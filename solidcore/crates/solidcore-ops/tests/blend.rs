@@ -27619,7 +27619,7 @@ mod pinched_floor {
 fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     all_fixes();
-    for (r, reverse) in [(0.09_f64, false), (0.1, false), (0.2, true)] {
+    for (r, reverse) in [(0.09_f64, false), (0.098, false), (0.1, false), (0.2, true)] {
         let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
         let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
         let body = boolean(block, pocket, BooleanOp::Subtract)

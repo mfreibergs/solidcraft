@@ -1086,6 +1086,65 @@ fn rails_wholly_past(
     Ok(out)
 }
 
+/// The last sample on a short rail can miss the part on the original
+/// support just before a four-edge crossing. Check which side owns the
+/// Join at the grid itself. Place the ball there on the original support
+/// and measure its centre against the other offset. The signed distance
+/// must be decreasing in magnitude along the continuation. This is only
+/// a direction test. The end solve and the trimmed-rail check still have
+/// to prove the proposed rollover.
+fn join_ahead(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    grid: VertexId,
+    continuation: EdgeId,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(target, continuation)? else {
+        return Ok(false);
+    };
+    let ivl = edge::interval(target, continuation)?;
+    let (a, b) = edge::start_end_vertices(target, continuation)?;
+    let (t, sense) = if a == Some(grid) {
+        (ivl.min(), 1.0)
+    } else if b == Some(grid) {
+        (ivl.max(), -1.0)
+    } else {
+        return Ok(false);
+    };
+    let values = curve.evaluate(k, t, 1, true, false)?;
+    let derivative = values
+        .get(1)
+        .ok_or_else(|| defect("the continuation returned no tangent", SM_ERR))?;
+    let tangent = *derivative * sense;
+    let project = |side: usize, p: Point3| -> Result<Option<(Point3, Vec3)>> {
+        let (Some(&face), Some(&offset)) = (inputs.faces.get(side), inputs.offsets.get(side))
+        else {
+            return Err(defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER));
+        };
+        let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+            return Ok(None);
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let foot = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        if !foot.success {
+            return Ok(None);
+        }
+        let normal = surface.evaluate_normal(k, foot.result_uv, KnotSide::Left, KnotSide::Left)?;
+        let base = surface.evaluate_point(k, foot.result_uv)?;
+        Ok(Some((base + normal * offset, normal)))
+    };
+    let point = crate::topology::vertex::point(target, grid)?;
+    let Some((centre, _)) = project(rail, point)? else {
+        return Ok(false);
+    };
+    let Some((opposite, normal)) = project(1 - rail, centre)? else {
+        return Ok(false);
+    };
+    Ok((centre - opposite).dot(normal) * tangent.dot(normal) < 0.)
+}
+
 /// A short round can lose its triangular support entirely. Its side edge
 /// ends at a four-edge grid. On the other side of that grid the adjacent
 /// round changes support partway along its rail. The Join moves to the
@@ -1158,6 +1217,12 @@ fn grid_rollover(
             let Some(to) = eu1::radial(target, beyond)? else {
                 continue;
             };
+            let Some(next) = eu1::edge(target, to)? else {
+                continue;
+            };
+            if !join_ahead(k, target, inputs, rail, grid, next)? {
+                continue;
+            }
             let mut trial = [None, None];
             let Some(slot) = trial.get_mut(rail) else {
                 continue;
