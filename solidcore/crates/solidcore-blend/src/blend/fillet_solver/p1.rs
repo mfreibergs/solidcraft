@@ -636,6 +636,8 @@ pub struct RolledEdge {
 /// The side edge at a Join continues across two tangent seams.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GridJoin {
+    /// Vertex common to the side edge and its continuation.
+    pub(crate) grid: VertexId,
     /// Side edge use on the original triangular support.
     pub(crate) from: EdgeuseId,
     /// Its continuation on the new support.

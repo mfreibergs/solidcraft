@@ -27611,49 +27611,53 @@ mod pinched_floor {
     }
 }
 
+fn round_slot_floor(r: f64, reverse: bool) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
+    let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
+    let body = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&body, [0., 25., 5.]);
+    blend(&body, Blend::Round, &[e], &[5.], &[], Corners::Filled).unwrap();
+    let tool = make_box([-4., 17., 5.], [8., 12., 16.]).unwrap();
+    let nose = [-4., 4.].map(|x| edge_at(&tool, [x, 29., 12.]));
+    blend(&tool, Blend::Round, &nose, &[4.], &[], Corners::Filled).unwrap();
+    let bottom = edge_at(&tool, [4., 20., 5.]);
+    let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
+    blend(
+        &tool,
+        Blend::Round,
+        &chain.members,
+        &[4.],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let picks = [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
+    let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
+        .unwrap()
+        .members;
+    assert_eq!(edges.len(), 6);
+    if reverse {
+        edges.reverse();
+    }
+    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 6]);
+    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+    cut
+}
+
 /// A horizontal floor round (axis y=20, z=10) meets the rounded end
 /// of a slot at (4,25,9). Its distance from the axis is sqrt(26).
 /// Below r=sqrt(26)-5 the contact crosses the flat side. Above it the
 /// contact crosses the spherical octant and then the upright cylinder.
 #[test]
 fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
-    use solidcore_ops::{boolean::boolean, BooleanOp};
     all_fixes();
     for (r, reverse) in [(0.09_f64, false), (0.098, false), (0.1, false), (0.2, true)] {
-        let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
-        let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
-        let body = boolean(block, pocket, BooleanOp::Subtract)
-            .unwrap()
-            .unwrap();
-        let e = edge_at(&body, [0., 25., 5.]);
-        blend(&body, Blend::Round, &[e], &[5.], &[], Corners::Filled).unwrap();
-        let tool = make_box([-4., 17., 5.], [8., 12., 16.]).unwrap();
-        let nose = [-4., 4.].map(|x| edge_at(&tool, [x, 29., 12.]));
-        blend(&tool, Blend::Round, &nose, &[4.], &[], Corners::Filled).unwrap();
-        let bottom = edge_at(&tool, [4., 20., 5.]);
-        let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
-        blend(
-            &tool,
-            Blend::Round,
-            &chain.members,
-            &[4.],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap();
-        let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
-        let picks =
-            [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
-        let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
-            .unwrap()
-            .members;
-        assert_eq!(edges.len(), 6);
-        if reverse {
-            edges.reverse();
-        }
-        let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-        assert_eq!(made.dropped, vec![false; 6]);
-        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let cut = round_slot_floor(r, reverse);
         let (record, order) = cut.to_record().unwrap();
         // The floor and both sides of the tool are tangent at the bottom of
         // the cut. Check the narrowing rounds just before that singular point,
@@ -27717,6 +27721,53 @@ fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
                     .any(|v| (Vec3::from(v.point) - expected).length() < 1e-6),
                 "{r}: {expected:?}"
             );
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// The two trims on a side coincide only when the ball centre lies on
+/// both offsets at the grid. Check the curves themselves: the B-rep can
+/// reuse a nearby vertex inside its tolerance for the shorter trim.
+#[test]
+fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    for r in [0.099, crossing, 0.0991] {
+        let cut = round_slot_floor(r, false);
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+        // Intersect the offset floor with the two coordinate planes of
+        // the grid. On the curved side project the centre back to R4.
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        let (x1, y, x2, z) = if r > crossing {
+            let scale = 4. / (4. + r);
+            let (y, z) = (scale * dy, scale * dz);
+            ((16. - y * y).sqrt(), y, (16. - z * z).sqrt(), z)
+        } else {
+            (4., dy, 4., dz)
+        };
+        for sign in [-1., 1.] {
+            for p in [
+                Vec3::new(sign * x1, 25. + y, 9.),
+                Vec3::new(sign * x2, 25., 9. + z),
+            ] {
+                assert!(
+                    ends.iter()
+                        .flatten()
+                        .any(|&v| Vec3::from(v).distance(p) < 1e-6),
+                    "r={r}: missing trim at {p:?}"
+                );
+                assert!(
+                    record
+                        .vertices
+                        .iter()
+                        .any(|v| Vec3::from(v.point).distance(p) <= v.tolerance),
+                    "r={r}: missing vertex at {p:?}"
+                );
+            }
         }
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());

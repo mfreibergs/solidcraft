@@ -1092,7 +1092,19 @@ impl Recovery<'_> {
             let mut guess = 0.0;
             if corner_eu.is_none() {
                 let [p0, p1] = params;
-                if (p0 - p1).abs() < 1.0e-3 {
+                // An interior seam and the other rail's terminal station
+                // cannot be the same event, even when their parameters agree
+                // to the pairing tolerance. Advancing the terminal rail here
+                // would end the walk before the split's last section is built.
+                let [r0, r1] = &rails;
+                let final0 = r0.index == r0.count - 1;
+                let final1 = r1.index == r1.count - 1;
+                let close = (p0 - p1).abs() < 1.0e-3;
+                if close && final0 != final1 {
+                    let i = usize::from(final0);
+                    guess = *get(&params, i)?;
+                    get_mut(&mut rails, i)?.index += 1;
+                } else if close {
                     guess = p0;
                     for r in &mut rails {
                         r.index += 1;

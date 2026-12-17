@@ -656,6 +656,21 @@ fn squeeze_rail(
             if start.distance(end) > 50.0 * tolerance {
                 continue;
             }
+            // A Join solved on the continuation across a grid needs
+            // this interval to reach its new support. It is a real piece
+            // even if it is shorter than the squeeze threshold.
+            let endpoint = if index == 0 {
+                edge::start_vertex(fillets.brep(), rail)?
+            } else if index == count - 1 {
+                edge::end_vertex(fillets.brep(), rail)?
+            } else {
+                None
+            };
+            if let Some(v) = endpoint {
+                if fillets.fillet_vertex(v)?.awaits_grid_rollover {
+                    continue;
+                }
+            }
             if index == 0 {
                 ops.connect(k, fillets, rail, 0, false, true)?;
             } else if index == count - 1 {

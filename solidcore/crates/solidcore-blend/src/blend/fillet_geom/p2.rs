@@ -4216,7 +4216,7 @@ impl FilletBrep {
                     fillet_geom1 = Some(other);
                     fillet_geom2 = Some(g);
                     vu1 = self.vu_at_rail_end(v, Some(other), None, None)?;
-                    grid_side = Some(join.to);
+                    grid_side = Some(join);
                     break;
                 }
             }
@@ -4685,7 +4685,7 @@ impl FilletBrep {
                     solvers.solver(id)
                 })?;
 
-            let side_eu2 = grid_side.unwrap_or(side_eu2);
+            let side_eu2 = grid_side.map_or(side_eu2, |join| join.to);
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
@@ -4814,7 +4814,7 @@ impl FilletBrep {
                 self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
             }
 
-            if grid_side.is_some() {
+            if let Some(join) = grid_side {
                 let base = solvers
                     .offset_surface(self, g2, other_rail_index)?
                     .ok_or_else(|| missing_set_up(OP, FilletSetUp::RailOffsetSurface))?
@@ -4822,6 +4822,19 @@ impl FilletBrep {
                 let contact = base.evaluate_point(k, tsect2.uv_pos(srf(other_rail_index, OP)?))?;
                 let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
                 let ivl = edge::interval(target, e)?;
+                // At the shared vertex the two rail ends already meet.
+                // There is no interval on the continuation to roll over.
+                let at_grid = contact.distance(vertex::point(target, join.grid)?) <= EFF_ZERO;
+                if at_grid {
+                    let (a, b) = edge::start_end_vertices(target, e)?;
+                    if a == Some(join.grid) {
+                        edgeuse_parameter2 = ivl.min();
+                    } else if b == Some(join.grid) {
+                        edgeuse_parameter2 = ivl.max();
+                    } else {
+                        return Err(missing_set_up(OP, FilletSetUp::RadialEdgeUse));
+                    }
+                }
                 if !ivl.contains_value(edgeuse_parameter2, 0.) {
                     self.fillet_vertex_mut(v)?
                         .set_status(FilStatus::SolverNotConverge);
@@ -4836,7 +4849,7 @@ impl FilletBrep {
                     Some(EntityRef::Edgeuse(on_neighbour)),
                 );
                 vertex.set_original_t_param(edgeuse_parameter2);
-                vertex.awaits_grid_rollover = true;
+                vertex.awaits_grid_rollover = !at_grid;
             }
             // Calculate Mate if needed (at most two)
             for jj in 0..2 {
