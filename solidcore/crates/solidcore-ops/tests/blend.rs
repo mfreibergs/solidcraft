@@ -27961,3 +27961,51 @@ fn a_tangent_grid_round_crosses_the_edge_after_passing_the_vertex() {
         assert_same_slot_trims(r, body, reversed);
     }
 }
+
+/// When the cutter nose is larger than the floor round, the two
+/// offset cylinders touch at the floor end of each rebuilt piece.
+/// Each rail must run from that tip to the contact on its own
+/// cylinder when the rolling centre reaches the seam at y = 25.
+#[test]
+fn a_tangent_grid_round_retraces_from_the_tangent_tip() {
+    all_fixes();
+    for (floor, nose, r) in [(3_f64, 4_f64, 0.1_f64), (2., 3., 0.005), (4., 4.05, 0.01)] {
+        let body = round_slot_at(floor, nose, r, |_, _| {});
+        let (record, order) = body.to_record().unwrap();
+        let ends = body.edge_samples(&order, &[0., 1.]).unwrap();
+        let tip = Vec3::new(0., 25. - floor, 5.);
+        let drop = (r * (2. * floor + r)).sqrt();
+        let dz = floor - nose - drop;
+        let x = ((nose + r).powi(2) - dz.powi(2)).sqrt();
+        for sign in [-1., 1.] {
+            let at_nose = Vec3::new(
+                sign * x * nose / (nose + r),
+                25.,
+                5. + nose + dz * nose / (nose + r),
+            );
+            let at_floor = Vec3::new(
+                sign * x,
+                25. - floor * r / (floor + r),
+                5. + floor - drop * floor / (floor + r),
+            );
+            for at in [at_nose, at_floor] {
+                assert!(
+                    ends.iter().any(|pair| {
+                        let [a, b] = pair.as_slice() else {
+                            return false;
+                        };
+                        let connects = |a, b| {
+                            Vec3::from(a).distance(tip) < 1e-6 && Vec3::from(b).distance(at) < 1e-6
+                        };
+                        connects(*a, *b) || connects(*b, *a)
+                    }),
+                    "R{r}: missing rail between {tip:?} and {at:?}"
+                );
+            }
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+        let reversed = round_slot_at(floor, nose, r, |_, edges| edges.reverse());
+        assert_same_slot_trims(r, body, reversed);
+    }
+}
