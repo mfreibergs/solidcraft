@@ -180,7 +180,121 @@ pub(super) struct Inputs {
     pub(super) chamfer: bool,
 }
 
+/// The topology tested in `grid_rollover`, independent of how far
+/// the ball rolls. Across a triangular support two tangent edges
+/// meet at the four-way vertex opposite the selected edge.
+fn borders_grid(k: &Kernel, target: &mut Brep, input: &Inputs) -> Result<bool> {
+    for face in input.faces {
+        let edges = face_p4::edges(target, face, None, false, None)?;
+        if edges.len() != 3 {
+            continue;
+        }
+        let mut sides = edges.into_iter().filter(|&e| e != input.edge);
+        let (Some(a), Some(b)) = (sides.next(), sides.next()) else {
+            continue;
+        };
+        let ((Some(u), Some(v)), (Some(w), Some(x))) = (
+            edge::start_end_vertices(target, a)?,
+            edge::start_end_vertices(target, b)?,
+        ) else {
+            continue;
+        };
+        let Some(grid) = [u, v].into_iter().find(|p| [w, x].contains(p)) else {
+            continue;
+        };
+        if crate::topology::vertex::edges(target, grid, None)?.len() != 4 {
+            continue;
+        }
+        let mut tangent = true;
+        for e in [a, b] {
+            tangent &= probe(test_manifold_tangent_rollover(k, target, e, input.tangency))?
+                .is_some_and(|(smooth, _)| smooth);
+        }
+        if tangent {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl FilletSession<'_> {
+    /// Trace a uniform open round from its interior out. At a grid, the
+    /// first trace seeds its neighbour and the first incident edge at
+    /// the corner supplies the shared trim vertex. Give the through
+    /// edges priority over the end edges in *both* traversals. Otherwise
+    /// an end can move the grid vertex before its neighbour reaches it.
+    fn order_grid_chain(
+        &mut self,
+        k: &Kernel,
+        ids: &[FilletSolverId],
+        ends: &[Vec<VertexId>],
+        inputs: &[Option<Inputs>],
+    ) -> Result<()> {
+        use crate::blend::fillet_executive::p3::VertexEntry;
+        use std::collections::BTreeMap;
+        let Some(Some(first)) = inputs.first() else {
+            return Ok(());
+        };
+        let mut links = BTreeMap::<VertexId, Vec<_>>::new();
+        for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
+            let (Some(input), &[a, b]) = (input, pair.as_slice()) else {
+                return Ok(());
+            };
+            if a == b || input.chamfer || input.offsets != first.offsets {
+                return Ok(());
+            }
+            let solver = FilletObject::Solver(id);
+            links.entry(a).or_default().push((b, solver, input));
+            links.entry(b).or_default().push((a, solver, input));
+        }
+        let mut terminals = links.iter().filter(|(_, l)| l.len() == 1);
+        let Some((&start, _)) = terminals.next() else {
+            return Ok(());
+        };
+        if terminals.count() != 1 || links.values().any(|l| l.len() > 2) {
+            return Ok(());
+        }
+        // Two terminals and no branches. A disjoint loop would leave
+        // some edges unvisited. Bound the walk by the number of edges.
+        let mut at_grid = false;
+        let mut at = start;
+        let mut prev = None;
+        let mut ranks = BTreeMap::new();
+        let indices = 0..ids.len();
+        for (left, right) in indices.clone().zip(indices.rev()) {
+            let Some(&(to, solver, input)) = links
+                .get(&at)
+                .and_then(|incident| incident.iter().find(|&&(v, _, _)| Some(v) != prev))
+            else {
+                return Ok(());
+            };
+            // Use the support topology even when a smaller round
+            // has not yet rolled beyond the triangular face.
+            let depth = left.min(right);
+            if depth > 0 && !at_grid {
+                at_grid = borders_grid(k, self.objects.target, input)?;
+            }
+            // Distance to the nearer end is independent of which
+            // terminal we walked from. Edge id only breaks equal depths.
+            ranks.insert(solver, (std::cmp::Reverse(depth), input.edge));
+            prev = Some(at);
+            at = to;
+        }
+        let exec = &mut self.executive;
+        if !at_grid || ranks.len() != exec.solvers.len() {
+            return Ok(());
+        }
+        exec.solvers.sort_by_key(|s| ranks.get(s));
+        for entry in exec.vertex_corner_map.values_mut() {
+            if let VertexEntry::SolverEdgeuses(pending) = entry {
+                pending
+                    .sort_by_key(|eu| exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s)));
+            }
+        }
+        exec.filleted_vertices.sort();
+        Ok(())
+    }
+
     /// A constant round of circular section, or a chamfer (the linear section on the same two
     /// offsets, #3465), whose ball's contact lies past a smooth far edge
     /// of a face beside it, all along its edge, rolls on the face beyond: that side's solver
@@ -369,6 +483,9 @@ impl FilletSession<'_> {
         // Adjacent solvers share the contacts. A coarser fit on either
         // side would let insertion identify the two ends of the short rail.
         if let Some(ends) = ends {
+            if ids.len() >= 3 {
+                self.order_grid_chain(k, &ids, &ends, &all_inputs)?;
+            }
             for (&id, pair) in ids.iter().zip(&ends) {
                 let base = self.objects.solver_mut(id)?.base_mut();
                 base.grid_end = None;

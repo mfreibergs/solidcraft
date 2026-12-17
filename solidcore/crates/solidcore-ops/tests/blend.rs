@@ -27612,6 +27612,14 @@ mod pinched_floor {
 }
 
 fn round_slot_floor(r: f64, reverse: bool) -> Body {
+    round_slot_floor_ordered(r, |edges| {
+        if reverse {
+            edges.reverse();
+        }
+    })
+}
+
+fn round_slot_floor_ordered(r: f64, reorder: impl FnOnce(&mut [usize])) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -27640,13 +27648,45 @@ fn round_slot_floor(r: f64, reverse: bool) -> Body {
         .unwrap()
         .members;
     assert_eq!(edges.len(), 6);
-    if reverse {
-        edges.reverse();
-    }
+    reorder(&mut edges);
     let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; 6]);
     assert!(cut.check(CheckLevel::All).unwrap().is_valid());
     cut
+}
+
+/// Permute the actual solver inputs after tangent expansion. Reversing
+/// the two picks alone can still produce the same expanded order.
+#[test]
+fn a_tangent_grid_round_keeps_its_trims_when_the_chain_is_shuffled() {
+    all_fixes();
+    let samples = |body: Body| {
+        let (_, order) = body.to_record().unwrap();
+        body.edge_samples(&order, &[0., 0.25, 0.5, 0.75, 1.])
+            .unwrap()
+    };
+    for r in [0.010, 0.099005, 0.0991] {
+        let expected = samples(round_slot_floor(r, false));
+        let mut actual = samples(round_slot_floor_ordered(r, |edges| {
+            let original = edges.to_vec();
+            for (slot, i) in edges.iter_mut().zip([5, 3, 1, 0, 4, 2]) {
+                *slot = original[i];
+            }
+        }));
+        assert_eq!(actual.len(), expected.len());
+        for curve in expected {
+            let matches =
+                |a: &[f64; 3], b: &[f64; 3]| Vec3::from(*a).distance(Vec3::from(*b)) < 1e-8;
+            let index = actual
+                .iter()
+                .position(|other| {
+                    curve.iter().zip(other).all(|(a, b)| matches(a, b))
+                        || curve.iter().rev().zip(other).all(|(a, b)| matches(a, b))
+                })
+                .unwrap_or_else(|| panic!("R{r}: missing edge through {curve:?}"));
+            actual.swap_remove(index);
+        }
+    }
 }
 
 /// A horizontal floor round (axis y=20, z=10) meets the rounded end
@@ -27750,13 +27790,17 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
         (crossing - 1.99e-5, false),
         (0.099, false),
         (0.099005, false),
+        (0.099005, true),
         (0.09901, false),
+        (0.09901, true),
         (crossing, false),
         (0.09903, false),
         (0.09903, true),
         (crossing + 2e-5, false),
         (0.09905, false),
+        (0.09905, true),
         (0.0991, false),
+        (0.0991, true),
         (0.245, false),
     ] {
         let cut = round_slot_floor(r, reverse);
