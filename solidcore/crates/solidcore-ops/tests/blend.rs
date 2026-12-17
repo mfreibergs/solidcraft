@@ -27610,3 +27610,69 @@ mod pinched_floor {
         assert!(rel(v, 3_044.572_788) < 1e-7, "{v}");
     }
 }
+
+/// A horizontal floor round (axis y=20, z=10) meets the rounded end
+/// of a slot at (4,25,9). Its distance from the axis is sqrt(26).
+/// Below r=sqrt(26)-5 the contact crosses the flat side. Above it the
+/// contact crosses the spherical octant and then the upright cylinder.
+#[test]
+fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    for (r, reverse) in [(0.09_f64, false), (0.1, false), (0.2, true)] {
+        let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
+        let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
+        let body = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e = edge_at(&body, [0., 25., 5.]);
+        blend(&body, Blend::Round, &[e], &[5.], &[], Corners::Filled).unwrap();
+        let tool = make_box([-4., 17., 5.], [8., 12., 16.]).unwrap();
+        let nose = [-4., 4.].map(|x| edge_at(&tool, [x, 29., 12.]));
+        blend(&tool, Blend::Round, &nose, &[4.], &[], Corners::Filled).unwrap();
+        let bottom = edge_at(&tool, [4., 20., 5.]);
+        let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
+        blend(
+            &tool,
+            Blend::Round,
+            &chain.members,
+            &[4.],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let picks =
+            [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
+        let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
+            .unwrap()
+            .members;
+        assert_eq!(edges.len(), 6);
+        if reverse {
+            edges.reverse();
+        }
+        let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, vec![false; 6]);
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let (record, _) = cut.to_record().unwrap();
+        let y = 20. + ((5. + r).powi(2) - 1.).sqrt();
+        let (xc, yc) = if y < 25. {
+            (4., y)
+        } else {
+            let dy = (y - 25.) * 4. / (4. + r);
+            ((16. - dy * dy).sqrt(), 25. + dy)
+        };
+        for x in [-xc, xc] {
+            let expected = Vec3::new(x, yc, 9.);
+            assert!(
+                record
+                    .vertices
+                    .iter()
+                    .any(|v| (Vec3::from(v.point) - expected).length() < 1e-6),
+                "{r}: {expected:?}"
+            );
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}

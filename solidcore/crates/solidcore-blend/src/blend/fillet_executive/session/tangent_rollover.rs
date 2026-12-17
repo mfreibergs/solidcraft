@@ -43,7 +43,7 @@ use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
-    FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
+    FilletSurfaceGeneratorType, GridJoin, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
@@ -347,7 +347,7 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
+                rails_wholly_past(k, on, solver, inputs, onto_edge_only, ends.as_deref())?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -1031,9 +1031,11 @@ fn rails_wholly_past(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    ends: Option<&[Vec<VertexId>]>,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
     // the section solves set the solver's trace state: it is put back after the probe
+    solver.base_mut().grid_join = None;
     let saved = solver.base().clone();
     let probed = probe(sides_wholly_off(k, target, solver, inputs, onto_edge_only));
     *solver.base_mut() = saved;
@@ -1057,7 +1059,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, trial)? {
+            if carried(k, on, solver, inputs, &sides, &sides.ts, trial)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1069,11 +1071,112 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, out)? {
+        if !carried(k, on, solver, inputs, &sides, &sides.ts, out)? {
             return Ok(none);
         }
     }
+    if out.iter().all(Option::is_none) && !inputs.chamfer && !onto_edge_only {
+        if let Some(ends) = ends {
+            if let Some((trial, join)) = grid_rollover(k, target, solver, inputs, &sides, ends)? {
+                solver.base_mut().grid_join = Some(join);
+                return Ok(trial);
+            }
+        }
+    }
     Ok(out)
+}
+
+/// A short round can lose its triangular support entirely. Its side edge
+/// ends at a four-edge grid. On the other side of that grid the adjacent
+/// round changes support partway along its rail. The Join moves to the
+/// continuation of the side edge. The original end section then belongs
+/// to the adjacent round, not to this one.
+///
+/// Only propose the change when the original rail was wholly off, both
+/// ends are joined and the new face carries every section except the one
+/// replaced by the Join. The new end must solve on the continuation.
+/// As for every sampled proposal,
+/// the complete trimmed rail is checked by `rolled_rails_on_their_faces`.
+fn grid_rollover(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    ends: &[Vec<VertexId>],
+) -> Result<Option<([Option<Rollover>; 2], GridJoin)>> {
+    let (Some(a), Some(b)) = edge::start_end_vertices(target, inputs.edge)? else {
+        return Ok(None);
+    };
+    if a == b
+        || [a, b]
+            .iter()
+            .any(|v| ends.iter().filter(|pair| pair.contains(v)).count() != 2)
+    {
+        return Ok(None);
+    }
+    for (rail, (&face, candidates)) in inputs.faces.iter().zip(&sides.candidates).enumerate() {
+        if sides.wholly_off.get(rail) != Some(&true)
+            || candidates.len() != 2
+            || face_p4::edges(target, face, None, false, None)?.len() != 3
+        {
+            continue;
+        }
+        for r in candidates.iter().filter(|r| !r.onto_edge) {
+            let Some(other) = candidates.iter().find(|c| !c.onto_edge && c.edge != r.edge) else {
+                continue;
+            };
+            let (Some(u), Some(v)) = edge::start_end_vertices(target, r.edge)? else {
+                continue;
+            };
+            let grid = if [a, b].contains(&u) {
+                v
+            } else if [a, b].contains(&v) {
+                u
+            } else {
+                continue;
+            };
+            if [a, b].contains(&grid)
+                || crate::topology::vertex::edges(target, grid, None)?.len() != 4
+            {
+                continue;
+            }
+            let Some(from) = edge::edgeuse_of_face(target, other.edge, Some(face))? else {
+                continue;
+            };
+            let Some(beyond) = crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                k,
+                target,
+                from,
+                grid,
+                Some(r.face),
+                inputs.tangency,
+            )?
+            else {
+                continue;
+            };
+            let Some(to) = eu1::radial(target, beyond)? else {
+                continue;
+            };
+            let mut trial = [None, None];
+            let Some(slot) = trial.get_mut(rail) else {
+                continue;
+            };
+            *slot = Some(*r);
+            // Keep the opposite end. Only the section at the old Join
+            // is outside the span the new support must carry.
+            let span = if [u, v].contains(&a) {
+                sides.ts.split_last().map(|(_, rest)| rest)
+            } else {
+                sides.ts.split_first().map(|(_, rest)| rest)
+            };
+            let Some(span) = span else { continue };
+            if carried(k, target, solver, inputs, sides, span, trial)? {
+                return Ok(Some((trial, GridJoin { from, to })));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The sides of a round whose ball's contact lies off its face at every section, with each
@@ -1330,12 +1433,15 @@ fn carried(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
+    ts: &[f64],
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
-    let trial = probe(carried_rolled(k, target, solver, inputs, sides, rollovers));
+    let trial = probe(carried_rolled(
+        k, target, solver, inputs, sides, ts, rollovers,
+    ));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
@@ -1458,6 +1564,7 @@ fn carried_rolled(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
+    ts: &[f64],
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     // each rolled side's fan surface and its v range, for an edge the ball rolls onto
@@ -1505,7 +1612,7 @@ fn carried_rolled(
         &inputs.offsets,
         past_domain,
         &sides.curve,
-        &sides.ts,
+        ts,
     )?
     else {
         return Ok(false);

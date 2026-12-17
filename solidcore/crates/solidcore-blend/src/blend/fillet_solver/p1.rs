@@ -633,6 +633,15 @@ pub struct RolledEdge {
     pub fan: FanParameter,
 }
 
+/// The side edge at a Join continues across two tangent seams.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridJoin {
+    /// Side edge use on the original triangular support.
+    pub(crate) from: EdgeuseId,
+    /// Its continuation on the new support.
+    pub(crate) to: EdgeuseId,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
@@ -738,6 +747,9 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The side edge use at a Join on a triangular support and its continuation
+    /// on the rolled face across a four-edge tangent grid.
+    pub(crate) grid_join: Option<GridJoin>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -843,6 +855,7 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            grid_join: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
