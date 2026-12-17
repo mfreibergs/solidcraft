@@ -1,0 +1,215 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 100,
+        "width": 60,
+        "height": 16,
+        "corner": [
+          -50,
+          -30,
+          0
+        ],
+        "name": "Tray",
+        "body_name": "Tray",
+        "operation": "new"
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "Outside",
+        "radius": 11,
+        "edges": [
+          [
+            50,
+            30,
+            8
+          ],
+          [
+            50,
+            -30,
+            8
+          ],
+          [
+            -50,
+            30,
+            8
+          ],
+          [
+            -50,
+            -30,
+            8
+          ]
+        ],
+        "body": "Tray"
+      }
+    },
+    {
+      "command": "solid.shell",
+      "params": {
+        "faces": [
+          [
+            0,
+            0,
+            16
+          ]
+        ],
+        "thickness": 6,
+        "name": "Shell"
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "Inside",
+        "radius": 5,
+        "edges": [
+          [
+            20,
+            24,
+            6
+          ]
+        ],
+        "body": "Tray"
+      }
+    },
+    {
+      "command": "solid.chamfer",
+      "params": {
+        "edges": [
+          [
+            20,
+            24,
+            16
+          ]
+        ],
+        "distance": 4,
+        "name": "Chamfer"
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "length": 10,
+        "width": 12,
+        "height": 16,
+        "corner": [
+          -5,
+          16,
+          6
+        ],
+        "name": "Tool",
+        "body_name": "Tool",
+        "operation": "new"
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "Nose",
+        "radius": 5,
+        "edges": [
+          [
+            5,
+            28,
+            12
+          ],
+          [
+            -5,
+            28,
+            12
+          ]
+        ],
+        "body": "Tool"
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "Tool bottom",
+        "radius": 5,
+        "edges": [
+          [
+            5,
+            20,
+            6
+          ]
+        ],
+        "body": "Tool"
+      }
+    },
+    {
+      "command": "solid.combine",
+      "params": {
+        "name": "Cut",
+        "operation": "cut",
+        "target": "Tray",
+        "tools": [
+          "Tool"
+        ]
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "all",
+        "radius": 0.2,
+        "edges": [
+          [
+            3,
+            27,
+            15
+          ],
+          [
+            -3,
+            27,
+            15
+          ],
+          [
+            4.898979485566356,
+            24,
+            11.5
+          ],
+          [
+            -4.898979485566356,
+            24,
+            11.5
+          ],
+          [
+            4.70718260286106,
+            23.76969600708473,
+            9.5
+          ],
+          [
+            -4.70718260286106,
+            23.76969600708473,
+            9.5
+          ],
+          [
+            2.5,
+            21.5,
+            6.669872981077806
+          ],
+          [
+            -2.5,
+            21.5,
+            6.669872981077806
+          ],
+          [
+            20,
+            24,
+            12
+          ],
+          [
+            20,
+            28,
+            16
+          ]
+        ],
+        "body": "Tray"
+      }
+    }
+  ]
+}
