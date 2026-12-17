@@ -223,7 +223,7 @@ impl FilletSession<'_> {
     /// the corner supplies the shared trim vertex. Give the through
     /// edges priority over the end edges in *both* traversals. Otherwise
     /// an end can move the grid vertex before its neighbour reaches it.
-    fn order_grid_chain(
+    fn order_grid_chains(
         &mut self,
         k: &Kernel,
         ids: &[FilletSolverId],
@@ -232,66 +232,96 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         use crate::blend::fillet_executive::p3::VertexEntry;
         use std::collections::BTreeMap;
-        let Some(Some(first)) = inputs.first() else {
-            return Ok(());
-        };
         let mut links = BTreeMap::<VertexId, Vec<_>>::new();
         for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
             let (Some(input), &[a, b]) = (input, pair.as_slice()) else {
                 return Ok(());
             };
-            if a == b || input.chamfer || input.offsets != first.offsets {
+            if a == b || input.chamfer {
                 return Ok(());
             }
             let solver = FilletObject::Solver(id);
             links.entry(a).or_default().push((b, solver, input));
             links.entry(b).or_default().push((a, solver, input));
         }
-        let mut terminals = links.iter().filter(|(_, l)| l.len() == 1);
-        let Some((&start, _)) = terminals.next() else {
-            return Ok(());
-        };
-        if terminals.count() != 1 || links.values().any(|l| l.len() > 2) {
-            return Ok(());
-        }
-        // Two terminals and no branches. A disjoint loop would leave
-        // some edges unvisited. Bound the walk by the number of edges.
-        let mut at_grid = false;
-        let mut at = start;
-        let mut prev = None;
         let mut ranks = BTreeMap::new();
-        let indices = 0..ids.len();
-        for (left, right) in indices.clone().zip(indices.rev()) {
-            let Some(&(to, solver, input)) = links
-                .get(&at)
-                .and_then(|incident| incident.iter().find(|&&(v, _, _)| Some(v) != prev))
-            else {
-                return Ok(());
-            };
-            // Use the support topology even when a smaller round
-            // has not yet rolled beyond the triangular face.
-            let depth = left.min(right);
-            if depth > 0 && !at_grid {
-                at_grid = borders_grid(k, self.objects.target, input)?;
+        // A chain ends at a free end or a branch. Follow only degree-two
+        // vertices, so an unrelated rim meeting the chain is never traced
+        // as part of it. Ignore closed loops and visit each path just once.
+        for (&start, choices) in links.iter().filter(|(_, l)| l.len() != 2) {
+            for &(mut at, solver, first) in choices {
+                let mut path = vec![(solver, first)];
+                let mut prev = start;
+                while let Some([a, b]) = links.get(&at).map(Vec::as_slice) {
+                    let &(to, next, input) = if a.0 == prev { b } else { a };
+                    if path.len() >= ids.len() {
+                        return Err(defect("open round traversal revisited an edge", SM_ERR));
+                    }
+                    path.push((next, input));
+                    prev = at;
+                    at = to;
+                }
+                // The sign of an offset follows the orientation of its
+                // supporting face. Only its magnitude is the ball radius.
+                if start >= at
+                    || path.len() < 3
+                    || path.iter().any(|(_, input)| {
+                        input.offsets.map(f64::abs) != first.offsets.map(f64::abs)
+                    })
+                {
+                    continue;
+                }
+                // Identify the grid by the support topology even when a
+                // small round has yet to roll past the triangular face.
+                let [_, interior @ .., _] = path.as_slice() else {
+                    continue;
+                };
+                let mut grid = false;
+                for &(_, input) in interior {
+                    if borders_grid(k, self.objects.target, input)? {
+                        grid = true;
+                        break;
+                    }
+                }
+                if !grid {
+                    continue;
+                }
+                let indices = 0..path.len();
+                for ((solver, input), (left, right)) in
+                    path.into_iter().zip(indices.clone().zip(indices.rev()))
+                {
+                    // Depth is independent of which end we walked from.
+                    ranks.insert(
+                        solver,
+                        (start, at, std::cmp::Reverse(left.min(right)), input.edge),
+                    );
+                }
             }
-            // Distance to the nearer end is independent of which
-            // terminal we walked from. Edge id only breaks equal depths.
-            ranks.insert(solver, (std::cmp::Reverse(depth), input.edge));
-            prev = Some(at);
-            at = to;
+        }
+        if ranks.is_empty() {
+            return Ok(());
         }
         let exec = &mut self.executive;
-        if !at_grid || ranks.len() != exec.solvers.len() {
-            return Ok(());
+        // Reorder only the chain slots. Keep every solver handle and
+        // leave branch corner incidences and other picks in place.
+        let mut ordered: Vec<_> = ranks.keys().copied().collect();
+        ordered.sort_by_key(|s| ranks.get(s));
+        let slots = exec.solvers.iter_mut().filter(|s| ranks.contains_key(s));
+        for (slot, solver) in slots.zip(ordered) {
+            *slot = solver;
         }
-        exec.solvers.sort_by_key(|s| ranks.get(s));
         for entry in exec.vertex_corner_map.values_mut() {
             if let VertexEntry::SolverEdgeuses(pending) = entry {
-                pending
-                    .sort_by_key(|eu| exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s)));
+                if pending.len() == 2 {
+                    pending.sort_by_key(|eu| {
+                        exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s))
+                    });
+                }
             }
         }
-        exec.filleted_vertices.sort();
+        if ranks.len() == exec.solvers.len() {
+            exec.filleted_vertices.sort();
+        }
         Ok(())
     }
 
@@ -484,7 +514,7 @@ impl FilletSession<'_> {
         // side would let insertion identify the two ends of the short rail.
         if let Some(ends) = ends {
             if ids.len() >= 3 {
-                self.order_grid_chain(k, &ids, &ends, &all_inputs)?;
+                self.order_grid_chains(k, &ids, &ends, &all_inputs)?;
             }
             for (&id, pair) in ids.iter().zip(&ends) {
                 let base = self.objects.solver_mut(id)?.base_mut();
