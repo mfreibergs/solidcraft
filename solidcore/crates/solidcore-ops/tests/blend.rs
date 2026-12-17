@@ -27823,6 +27823,72 @@ fn a_tangent_grid_join_can_move_past_more_than_one_section() {
     check_taper_normals(&cut, 5., 0.5);
 }
 
+/// A rail crossing a face near the vertex common to its two seams.
+/// At the first two radii the Join is inside the combined search band.
+/// At the third only the interior of the rail enters that band.
+#[test]
+fn a_tangent_grid_rail_splits_both_seams_even_when_it_passes_close_to_the_vertex() {
+    all_fixes();
+    for (floor, nose, past) in [(3_f64, 2_f64, 12e-6), (5., 3., 20e-6), (3., 2., 21e-6)] {
+        let d = floor - nose;
+        let r = floor.hypot(d) - floor + past;
+        let cut = round_slot_at(floor, nose, r, |_, _| {});
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+
+        // Intersect the offset floor with each seam plane, then
+        // project the rolling centre back to the spherical nose.
+        let scale = nose / (nose + r);
+        let y = scale * (((floor + r).powi(2) - d * d).sqrt() - floor);
+        let z = scale * (d - ((floor + r).powi(2) - floor * floor).sqrt());
+        for sign in [-1., 1.] {
+            let at = |dy: f64, dz: f64| {
+                Vec3::new(
+                    sign * (nose * nose - dy * dy - dz * dz).sqrt(),
+                    25. + dy,
+                    5. + nose + dz,
+                )
+            };
+            let start = at(y, 0.);
+            let end = at(0., z);
+            for p in [start, end] {
+                // Two rail pieces, the remaining seam and the arc
+                // between the two fillet patches meet at each contact.
+                assert_eq!(
+                    record
+                        .vertices
+                        .iter()
+                        .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
+                        .count(),
+                    1,
+                    "{r}: {p:?}"
+                );
+                assert_eq!(
+                    ends.iter()
+                        .flatten()
+                        .filter(|&&q| Vec3::from(q).distance(p) < 1e-8)
+                        .count(),
+                    4,
+                    "{r}: {p:?}"
+                );
+            }
+            let joins = |u: [f64; 3], v: [f64; 3]| {
+                Vec3::from(u).distance(start) < 1e-8 && Vec3::from(v).distance(end) < 1e-8
+            };
+            assert!(ends.iter().any(|pair| {
+                matches!(pair.as_slice(), [u, v] if joins(*u, *v) || joins(*v, *u))
+            }));
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+        assert_same_slot_trims(
+            r,
+            cut,
+            round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
+        );
+    }
+}
+
 /// At equal support radii each side of the slot has one five-edge
 /// vertex. The ball passes from cylinder to sphere to upright cylinder.
 /// Both contacts at both seams must survive, even when picks are reversed.

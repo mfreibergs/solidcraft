@@ -254,7 +254,7 @@ pub(super) fn classify(
     };
     geometry.body(role).face(face)?;
     let mut objects = FaceObjectsMut { geometry, role };
-    curve_on_classify_mut(
+    let modified = curve_on_classify_mut(
         k,
         face,
         &mut objects,
@@ -263,7 +263,147 @@ pub(super) fn classify(
         false,
         false,
         true,
-    )
+    )?;
+    if role == InsertionBody::Target && cc.doing_fillets() {
+        resolve_rail_span(geometry, k, face, cc)?;
+    }
+    Ok(modified)
+}
+
+/// A short rail between two seams can pass through the combined
+/// search band of a vertex without touching its ball. In that case
+/// the face query can split the rail at the closest point and label
+/// the rest coincident with the exit seam. The Join and the rollover
+/// already solved a contact on each seam. Use them only when the two
+/// live edges on this face still agree with those solutions and the
+/// whole rail is proved clear of the vertex.
+fn resolve_rail_span(
+    geometry: &InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    face: FaceId,
+    cc: &mut CurveClassification<FilletObject>,
+) -> Result<()> {
+    use crate::blend::fillet_geom::p1::FilletEdgeType;
+    use crate::geom::tol::ScaledZero;
+    use crate::intersect::point_class::PointClassType as Pc;
+    use crate::topology::{edge, edgeuse::p1 as eu, vertex};
+
+    let (Some(FilletObject::Curve(FilletBody::Pseudo, rail)), [a, b]) =
+        (cc.curve(), cc.intervals())
+    else {
+        return Ok(());
+    };
+    let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(grid))) = a.end.object()
+    else {
+        return Ok(());
+    };
+    if a.end.object() != b.start.object()
+        || a.end.point_class() != Pc::Vertex
+        || b.start.point_class() != Pc::Vertex
+    {
+        return Ok(());
+    }
+    let reverse = match (a.mid.point_class(), b.mid.point_class()) {
+        (Pc::Unknown | Pc::Face, Pc::Edge) => false,
+        (Pc::Edge, Pc::Unknown | Pc::Face) => true,
+        _ => return Ok(()),
+    };
+    let (near, along, far) = if reverse {
+        (b.end, a.mid, a.start)
+    } else {
+        (a.start, b.mid, b.end)
+    };
+    let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Edge(exit))) = far.object()
+    else {
+        return Ok(());
+    };
+    let pseudo = &geometry.pseudo;
+    let target = &geometry.target;
+    let fe = pseudo.fillet_edge(rail)?;
+    if along.object() != far.object()
+        || !far.are_parameters_set()
+        || fe.fillet_edge_type() != FilletEdgeType::Rail
+        || fe.original_face() != Some(face)
+    {
+        return Ok(());
+    }
+    let (Some(start), Some(end)) = edge::start_end_vertices(pseudo.brep(), rail)? else {
+        return Ok(());
+    };
+    let (join, split) = if reverse { (end, start) } else { (start, end) };
+    let contact = pseudo.fillet_vertex(join)?;
+    let Some(EntityRef::Edgeuse(side)) = contact.point_class_object() else {
+        return Ok(());
+    };
+    let Some(entry) = eu::edge(target, side)? else {
+        return Ok(());
+    };
+    let on_entry = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(entry));
+    if entry == exit
+        || !contact.point_classification().are_parameters_set()
+        || near.object().is_some_and(|o| o != on_entry)
+        || pseudo.fillet_vertex(split)?.point_class_object() != Some(EntityRef::Edge(exit))
+    {
+        return Ok(());
+    }
+    let sides = vertex::edges(target, grid, Some(face))?;
+    if sides.len() != 2 || !sides.contains(&entry) || !sides.contains(&exit) {
+        return Ok(());
+    }
+    let Some(curve) = edge::curve(pseudo.brep(), rail)? else {
+        return Ok(());
+    };
+    let zone = vertex::tolerance(target, grid)?;
+    let corner = vertex::point(target, grid)?;
+    let mut span = *a;
+    span.set_interval(&cc.interval());
+    span.end = b.end;
+    let t = contact.original_t_param();
+    let first = if reverse {
+        &mut span.end
+    } else {
+        &mut span.start
+    };
+    first.set_class_object(Pc::Edge, Some(on_entry));
+    first.set_t_param(t, false);
+    let ends = if reverse {
+        [exit, entry]
+    } else {
+        [entry, exit]
+    };
+    for ((edge_id, pc), param) in ends
+        .into_iter()
+        .zip([&mut span.start, &mut span.end])
+        .zip([span.interval.min(), span.interval.max()])
+    {
+        let domain = edge::interval(target, edge_id)?;
+        if !(domain.min() < pc.t_param() && pc.t_param() < domain.max()) {
+            return Ok(());
+        }
+        let Some(seam) = edge::evaluation_curve(target, edge_id)? else {
+            return Ok(());
+        };
+        let on_seam = seam.evaluate_point(k, pc.t_param())?;
+        let gap = curve.evaluate_point(k, param)?.distance(on_seam);
+        if !gap.is_finite() || gap > on_seam.scaled_zero() || on_seam.distance(corner) <= zone {
+            return Ok(());
+        }
+        pc.set_gap_3d(gap);
+        pc.set_sss_point(on_seam);
+    }
+    if !super::super::super::tangent_rollover::clears_vertex(k, curve, corner, zone)? {
+        return Ok(());
+    }
+    span.mid.set_class_object(
+        Pc::Face,
+        Some(FilletObject::Topology(
+            FilletBody::Target,
+            EntityRef::Face(face),
+        )),
+    );
+    cc.remove_at(1)?;
+    *cc.at_mut(0)? = span;
+    Ok(())
 }
 
 /// Legacy const query entry; owning native paths call `classify` instead.

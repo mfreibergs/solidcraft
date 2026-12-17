@@ -3363,6 +3363,47 @@ fn rail_clear_of_within(
     pieces: &[RailPiece],
     gap: f64,
 ) -> Result<bool> {
+    prove_clear(k, pieces, gap, |centre, want| match uv_box {
+        Some(uv_box) => {
+            let surface = crate::topology::face::p2::surface(target, face)?.ok_or_else(|| {
+                Failure::new(OP, BlendFailure::FaceHasNoSurface)
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .at(EntityRef::Face(face))
+                    .into_error()
+            })?;
+            crate::query::distance_bound::surface_distance_lower_bound(
+                k,
+                surface,
+                Some(uv_box),
+                centre,
+                want,
+            )
+        }
+        None => {
+            crate::query::distance_bound::face_distance_lower_bound(k, target, face, centre, want)
+        }
+    })
+}
+
+/// The fit zones can overlap even when the entire rail stays outside
+/// the vertex ball. Bound the same pieces as for face clearance.
+pub(super) fn clears_vertex(k: &Kernel, curve: &Curve, point: Point3, zone: f64) -> Result<bool> {
+    let interval = curve.natural_interval();
+    let Some(pieces) = rail_pieces_with_kernel(Some(k), curve, interval.min(), interval.max())?
+    else {
+        return Ok(false);
+    };
+    prove_clear(k, &pieces, zone, |centre, _| {
+        Ok(centre.distance(point) * (1. - crate::nurbs::math::gamma(8)))
+    })
+}
+
+fn prove_clear(
+    k: &Kernel,
+    pieces: &[RailPiece],
+    gap: f64,
+    lower_bound: impl Fn(Point3, f64) -> Result<f64>,
+) -> Result<bool> {
     use crate::nurbs::math::gamma;
     let mut stack: Vec<RailPiece> = pieces.iter().rev().cloned().collect();
     let mut bounded = 0;
@@ -3376,27 +3417,7 @@ fn rail_clear_of_within(
             return Ok(false);
         };
         let want = (radius + gap) * (1.0 + gamma(2));
-        let lower = match uv_box {
-            Some(uv_box) => {
-                let surface =
-                    crate::topology::face::p2::surface(target, face)?.ok_or_else(|| {
-                        Failure::new(OP, BlendFailure::FaceHasNoSurface)
-                            .with_status(SM_ERR_NULL_POINTER)
-                            .at(EntityRef::Face(face))
-                            .into_error()
-                    })?;
-                crate::query::distance_bound::surface_distance_lower_bound(
-                    k,
-                    surface,
-                    Some(uv_box),
-                    centre,
-                    want,
-                )?
-            }
-            None => crate::query::distance_bound::face_distance_lower_bound(
-                k, target, face, centre, want,
-            )?,
-        };
+        let lower = lower_bound(centre, want)?;
         let clear = (lower - radius) * (1.0 - gamma(1));
         if clear > gap {
             continue;
@@ -3694,6 +3715,23 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    #[test]
+    fn both_ends_outside_the_vertex_do_not_prove_the_whole_rail_is_clear() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let grid = Point3::new(1., 2., 3.);
+        let clear = |height| {
+            let middle = grid + Vec3::Y * height;
+            let line =
+                Line::create_line_segment(3, middle - Vec3::X, middle + Vec3::X, None).unwrap();
+            clears_vertex(&k, &Curve::from(line), grid, 0.125).unwrap()
+        };
+        assert!(!clear(0.));
+        assert!(!clear(0.125));
+        assert!(clear(0.15));
     }
 
     #[test]
