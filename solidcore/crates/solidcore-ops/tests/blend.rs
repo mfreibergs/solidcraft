@@ -27654,7 +27654,53 @@ fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
         let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
         assert_eq!(made.dropped, vec![false; 6]);
         assert!(cut.check(CheckLevel::All).unwrap().is_valid());
-        let (record, _) = cut.to_record().unwrap();
+        let (record, order) = cut.to_record().unwrap();
+        // The floor and both sides of the tool are tangent at the bottom of
+        // the cut. Check the narrowing rounds just before that singular point,
+        // where a closed body alone does not catch a crease.
+        let tip = Vec3::new(0., 20., 5.);
+        let ends: Vec<_> = record
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                e.vertices
+                    .iter()
+                    .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
+                    .then_some(i)
+            })
+            .collect();
+        assert!(ends.len() >= 4);
+        let angle = 0.5_f64;
+        let report = cut
+            .continuity_report(
+                &order,
+                &ends,
+                65,
+                solidcore_ops::continuity::ContinuityTolerances {
+                    gap_mm: 1e-3,
+                    angle_rad: angle.to_radians(),
+                    curvature_per_mm: 0.,
+                    curvature_change_per_mm2: 0.,
+                    curvature_change_rate_per_mm3: 0.,
+                },
+            )
+            .unwrap();
+        assert!(report.unmeasured.is_empty());
+        assert_eq!(report.seams.len(), ends.len());
+        for seam in report.seams {
+            let interior: Vec<_> = seam
+                .stations
+                .iter()
+                .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
+                .collect();
+            assert_eq!(interior.len(), 63);
+            let peak = interior
+                .iter()
+                .map(|s| s.normal_angle_deg)
+                .fold(0., f64::max);
+            assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
+        }
         let y = 20. + ((5. + r).powi(2) - 1.).sqrt();
         let (xc, yc) = if y < 25. {
             (4., y)

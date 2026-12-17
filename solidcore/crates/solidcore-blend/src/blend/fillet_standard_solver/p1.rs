@@ -3065,6 +3065,50 @@ fn section_mut<'a>(
         .ok_or_else(|| SolidError::invalid_input(op, "cross section index out of range"))
 }
 
+/// At the end of a constant-radius round that narrows to a point, the two rails
+/// can be quite straight even where the arc between them changes rapidly. The
+/// knots from the rails alone then leave the skin's first interior row off the
+/// limiting tangent plane. Give the skin sections up to the point where even a
+/// straight chord approximates the circle within the requested tolerance.
+///
+/// The chord of a circle of radius r and sagitta h has length squared
+/// 4h(2r - h). Knot insertion preserves both rail curves.
+fn refine_point_span(
+    rail1: &mut BSplineCurve,
+    rail2: &mut BSplineCurve,
+    knots: &mut Vec<f64>,
+    at_start: bool,
+    radius: f64,
+    tol: f64,
+) -> Result<()> {
+    if radius <= tol {
+        return Ok(());
+    }
+    let chord = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
+    loop {
+        let n = knots.len();
+        let (end, near) = if at_start {
+            (0, 1)
+        } else {
+            (sub(n, 1, OP_CIRC)?, sub(n, 2, OP_CIRC)?)
+        };
+        let t = knot(knots, near, OP_CIRC)?;
+        if rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?) <= chord {
+            return Ok(());
+        }
+        let mid = f64::midpoint(knot(knots, end, OP_CIRC)?, t);
+        rail1.insert_one_knot(mid, 1)?;
+        rail2.insert_one_knot(mid, 1)?;
+        *knots = rail1.knots(None)?.0;
+        if knots.len() <= n {
+            return Err(SolidError::blend_trace(
+                OP_CIRC,
+                TraceFailure::RailKnotsNotRefinable { knots: n },
+            ));
+        }
+    }
+}
+
 /// The cross boundary derivative surface at one end of a skin: the ruled surface from
 /// the end cross section to its copy scaled, translated and rotated onto the rail
 /// tangents `start` / `end` (`CreateByScaleTransRot`), over `[curve interval] x [0, 1]`
@@ -3458,7 +3502,7 @@ impl CircularCrossSectionFsg {
 
         // Surface creation requires 4 or more cross sections so add
         // some extra knots if needed.
-        let knots = add_section_knots(rail1, rail2, knots, true, OP)?;
+        let mut knots = add_section_knots(rail1, rail2, knots, true, OP)?;
 
         // Where the rails meet at an end of the fillet (a degenerate corner whose cross
         // section is a point, or a trace that ends where the blend closes up), both rails
@@ -3491,6 +3535,10 @@ impl CircularCrossSectionFsg {
                 };
                 let (_, w) = rail.control_point(ControlPointForm::EuclideanRational, idx)?;
                 rail.set_control_point(ControlPointForm::EuclideanRational, idx, meet, w)?;
+            }
+            if !ball_radius_varies && !self.approximate_arcs {
+                let radius = meet.distance(center_line.evaluate_point(k, t)?);
+                refine_point_span(rail1, rail2, &mut knots, end == 0, radius, approx_tol_3d)?;
             }
         }
 
