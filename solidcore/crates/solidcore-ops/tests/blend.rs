@@ -27857,6 +27857,25 @@ fn a_tangent_grid_join_with_a_short_boundary_span() {
     }
 }
 
+/// A short rail can enter the old grid vertex's zone while the two
+/// contacts that replace it are still separated by more than that zone.
+#[test]
+fn a_tangent_grid_join_crosses_the_vertex_zone_between_distinct_contacts() {
+    all_fixes();
+    for (floor, nose, past) in [
+        (5_f64, 3_f64, 11e-6),
+        (5., 3., 9e-6),
+        (3., 2., 7e-6),
+        (3., 2., 10.5e-6),
+        (5., 3., 10e-6),
+        (1.5, 1., 10.5e-6),
+        (2.5, 1.5, 10e-6),
+    ] {
+        let r = floor.hypot(floor - nose) - floor + past;
+        check_slot_rail_contacts(floor, nose, r);
+    }
+}
+
 fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
     let d = floor - nose;
     let cut = round_slot_at(floor, nose, r, |_, _| {});
