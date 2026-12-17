@@ -273,7 +273,7 @@ pub(super) fn classify(
 /// A short rail between two seams can pass through the combined
 /// search band of a vertex without touching its ball. In that case
 /// the face query can split the rail at the closest point and label
-/// the rest coincident with the exit seam. The Join and the rollover
+/// one or both intervals coincident with the exit seam. The Join and the rollover
 /// already solved a contact on each seam. Use them only when the two
 /// live edges on this face still agree with those solutions and the
 /// whole rail is proved clear of the vertex.
@@ -303,47 +303,56 @@ fn resolve_rail_span(
     {
         return Ok(());
     }
-    let reverse = match (a.mid.point_class(), b.mid.point_class()) {
-        (Pc::Unknown | Pc::Face, Pc::Edge) => false,
-        (Pc::Edge, Pc::Unknown | Pc::Face) => true,
-        _ => return Ok(()),
-    };
-    let (near, along, far) = if reverse {
-        (b.end, a.mid, a.start)
-    } else {
-        (a.start, b.mid, b.end)
-    };
-    let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Edge(exit))) = far.object()
-    else {
-        return Ok(());
-    };
     let pseudo = &geometry.pseudo;
     let target = &geometry.target;
     let fe = pseudo.fillet_edge(rail)?;
-    if along.object() != far.object()
-        || !far.are_parameters_set()
-        || fe.fillet_edge_type() != FilletEdgeType::Rail
-        || fe.original_face() != Some(face)
-    {
+    if fe.fillet_edge_type() != FilletEdgeType::Rail || fe.original_face() != Some(face) {
         return Ok(());
     }
     let (Some(start), Some(end)) = edge::start_end_vertices(pseudo.brep(), rail)? else {
         return Ok(());
     };
-    let (join, split) = if reverse { (end, start) } else { (start, end) };
-    let contact = pseudo.fillet_vertex(join)?;
-    let Some(EntityRef::Edgeuse(side)) = contact.point_class_object() else {
-        return Ok(());
+    // A shallow rail can be classified on the exit seam on *both*
+    // sides of the vertex. Orient by the solved Join (edge use) and
+    // rollover split (edge), independent of the tentative intervals.
+    let first = pseudo.fillet_vertex(start)?;
+    let last = pseudo.fillet_vertex(end)?;
+    let (contact, side, exit, reverse) =
+        match (first.point_class_object(), last.point_class_object()) {
+            (Some(EntityRef::Edgeuse(side)), Some(EntityRef::Edge(exit))) => {
+                (first, side, exit, false)
+            }
+            (Some(EntityRef::Edge(exit)), Some(EntityRef::Edgeuse(side))) => {
+                (last, side, exit, true)
+            }
+            _ => return Ok(()),
+        };
+    let (near, across, along, far) = if reverse {
+        (b.end, b.mid, a.mid, a.start)
+    } else {
+        (a.start, a.mid, b.mid, b.end)
     };
+    let on_exit = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(exit));
+    if along.point_class() != Pc::Edge
+        || along.object() != Some(on_exit)
+        || far.object() != Some(on_exit)
+        || !far.are_parameters_set()
+    {
+        return Ok(());
+    }
     let Some(entry) = eu::edge(target, side)? else {
         return Ok(());
     };
     let on_entry = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(entry));
-    if entry == exit
-        || !contact.point_classification().are_parameters_set()
-        || near.object().is_some_and(|o| o != on_entry)
-        || pseudo.fillet_vertex(split)?.point_class_object() != Some(EntityRef::Edge(exit))
-    {
+    if entry == exit || !contact.point_classification().are_parameters_set() {
+        return Ok(());
+    }
+    let agrees = match across.point_class() {
+        Pc::Unknown | Pc::Face => near.object().is_none_or(|o| o == on_entry),
+        Pc::Edge => across.object() == Some(on_exit) && near.object() == Some(on_exit),
+        _ => false,
+    };
+    if !agrees {
         return Ok(());
     }
     let sides = vertex::edges(target, grid, Some(face))?;

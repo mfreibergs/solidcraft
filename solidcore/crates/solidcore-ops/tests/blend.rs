@@ -27832,61 +27832,87 @@ fn a_tangent_grid_rail_splits_both_seams_even_when_it_passes_close_to_the_vertex
     for (floor, nose, past) in [(3_f64, 2_f64, 12e-6), (5., 3., 20e-6), (3., 2., 21e-6)] {
         let d = floor - nose;
         let r = floor.hypot(d) - floor + past;
-        let cut = round_slot_at(floor, nose, r, |_, _| {});
-        let (record, order) = cut.to_record().unwrap();
-        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
-
-        // Intersect the offset floor with each seam plane, then
-        // project the rolling centre back to the spherical nose.
-        let scale = nose / (nose + r);
-        let y = scale * (((floor + r).powi(2) - d * d).sqrt() - floor);
-        let z = scale * (d - ((floor + r).powi(2) - floor * floor).sqrt());
-        for sign in [-1., 1.] {
-            let at = |dy: f64, dz: f64| {
-                Vec3::new(
-                    sign * (nose * nose - dy * dy - dz * dz).sqrt(),
-                    25. + dy,
-                    5. + nose + dz,
-                )
-            };
-            let start = at(y, 0.);
-            let end = at(0., z);
-            for p in [start, end] {
-                // Two rail pieces, the remaining seam and the arc
-                // between the two fillet patches meet at each contact.
-                assert_eq!(
-                    record
-                        .vertices
-                        .iter()
-                        .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
-                        .count(),
-                    1,
-                    "{r}: {p:?}"
-                );
-                assert_eq!(
-                    ends.iter()
-                        .flatten()
-                        .filter(|&&q| Vec3::from(q).distance(p) < 1e-8)
-                        .count(),
-                    4,
-                    "{r}: {p:?}"
-                );
-            }
-            let joins = |u: [f64; 3], v: [f64; 3]| {
-                Vec3::from(u).distance(start) < 1e-8 && Vec3::from(v).distance(end) < 1e-8
-            };
-            assert!(ends.iter().any(|pair| {
-                matches!(pair.as_slice(), [u, v] if joins(*u, *v) || joins(*v, *u))
-            }));
-        }
-        let (read, _) = Body::from_record(&record, true).unwrap();
-        assert!(read.check(CheckLevel::All).unwrap().is_valid());
-        assert_same_slot_trims(
-            r,
-            cut,
-            round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
-        );
+        check_slot_rail_contacts(floor, nose, r);
     }
+}
+
+/// A short offset between the floor and nose leaves both seams on
+/// one side of the join. The opposite support is a single face.
+#[test]
+fn a_tangent_grid_join_on_a_continuous_floor() {
+    all_fixes();
+    for r in [0.01, 0.1, 0.2] {
+        check_slot_rail_contacts(4., 3.999, r);
+    }
+}
+
+/// The short first trim span leaves the boundary monotonically.
+/// Flattening its first interior tangent introduces a spurious cusp.
+#[test]
+fn a_tangent_grid_join_with_a_short_boundary_span() {
+    all_fixes();
+    let crossing = 5_f64.hypot(0.5) - 5.;
+    for past in [20e-6, 21e-6, 22e-6] {
+        check_slot_rail_contacts(5., 4.5, crossing + past);
+    }
+}
+
+fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
+    let d = floor - nose;
+    let cut = round_slot_at(floor, nose, r, |_, _| {});
+    let (record, order) = cut.to_record().unwrap();
+    let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+
+    // Intersect the offset floor with each seam plane, then
+    // project the rolling centre back to the spherical nose.
+    let scale = nose / (nose + r);
+    let y = scale * (((floor + r).powi(2) - d * d).sqrt() - floor);
+    let z = scale * (d - ((floor + r).powi(2) - floor * floor).sqrt());
+    for sign in [-1., 1.] {
+        let at = |dy: f64, dz: f64| {
+            Vec3::new(
+                sign * (nose * nose - dy * dy - dz * dz).sqrt(),
+                25. + dy,
+                5. + nose + dz,
+            )
+        };
+        let start = at(y, 0.);
+        let end = at(0., z);
+        for p in [start, end] {
+            // Two rail pieces, the remaining seam and the arc
+            // between the two fillet patches meet at each contact.
+            assert_eq!(
+                record
+                    .vertices
+                    .iter()
+                    .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
+                    .count(),
+                1,
+                "{r}: {p:?}"
+            );
+            assert_eq!(
+                ends.iter()
+                    .flatten()
+                    .filter(|&&q| Vec3::from(q).distance(p) < 1e-8)
+                    .count(),
+                4,
+                "{r}: {p:?}"
+            );
+        }
+        let joins = |u: [f64; 3], v: [f64; 3]| {
+            Vec3::from(u).distance(start) < 1e-8 && Vec3::from(v).distance(end) < 1e-8
+        };
+        assert!(ends
+            .iter()
+            .any(|pair| { matches!(pair.as_slice(), [u, v] if joins(*u, *v) || joins(*v, *u)) }));
+    }
+    let (read, _) = Body::from_record(&record, true).unwrap();
+    assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    assert_same_slot_trims(
+        r,
+        cut,
+        round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
+    );
 }
 
 /// At equal support radii each side of the slot has one five-edge
