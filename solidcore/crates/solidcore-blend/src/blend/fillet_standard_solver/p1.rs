@@ -73,7 +73,8 @@
 //!   `CircularCrossSectionFsg::create_surface_from_curves` with exact arcs takes a second pass when its circles' arc counts differ, building
 //!   each circle of fewer arcs again with the most (`ArcCounts`), as the approximated
 //!   arcs' second pass does with knots; and each point section takes the nearest
-//!   circle's arcs and weights (`collapse_point_sections`).
+//!   circle's arcs, with the limiting weights at a constant-radius tip
+//!   (`collapse_point_sections`).
 //! - **Mirrored sections mirrored once.** (WR-21288, not upstream) With mirrored
 //!   approximated arcs of equal radii, the second pass keeps a section that already has
 //!   the most knots as the first pass mirrored it; upstream mirrors it a second time,
@@ -3014,12 +3015,20 @@ impl ArcCounts {
 
 /// WR-711 (not upstream): each point section of
 /// a round of exact circles (where its rails meet, upstream's degree 1 point curve)
-/// becomes the circle nearest it along the rails collapsed onto its point, the same
-/// arcs and weights. The point is the limit of the circles beside it; as a point curve
-/// its weights were 1 where theirs are `cos(a/4)`, and the skin's weights swung between
-/// them (a variable round that ends in a point was 3.4e-4 off its balls, 8.1e-5 with
-/// the circle's).
-fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<()> {
+/// takes the arc count of its nearest circle. When the radius vanishes the
+/// angle need not vanish. Keep that circle's weights then (a variable round
+/// ending in a point was 3.4e-4 off its balls, 8.1e-5 with the circle's).
+///
+/// When the rails meet on a ball of fixed positive radius the minor arc's
+/// angle tends to zero, so its middle weight tends to one. Use the limit:
+/// scaling the point by the neighbouring weight and dividing back can move
+/// just the middle pole by one ulp, leaving a nonzero transverse derivative
+/// where the section must collapse exactly.
+fn collapse_point_sections(
+    sections: &mut [BSplineCurve],
+    params: &[f64],
+    fixed_minor_arc: bool,
+) -> Result<()> {
     let is_circle = |c: &BSplineCurve| ArcCounts::arcs_of(c).map(|n| n.is_some());
     for i in 0..sections.len() {
         let Some(section) = sections.get(i) else {
@@ -3044,7 +3053,13 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
             continue;
         };
         for j in 0..circle.number_control_points()? {
-            let (_, w) = circle.control_point(ControlPointForm::EuclideanRational, j)?;
+            let w = if fixed_minor_arc {
+                1.0
+            } else {
+                circle
+                    .control_point(ControlPointForm::EuclideanRational, j)?
+                    .1
+            };
             circle.set_control_point(ControlPointForm::EuclideanRational, j, start, w)?;
         }
         if let Some(slot) = sections.get_mut(i) {
@@ -3620,9 +3635,13 @@ impl CircularCrossSectionFsg {
             }
         }
 
-        // a point section takes the nearest circle's arcs and weights (WR-711)
+        // A point section keeps the adjacent arc structure (WR-711).
         if arcs.on {
-            collapse_point_sections(&mut sections, &params)?;
+            collapse_point_sections(
+                &mut sections,
+                &params,
+                !ball_radius_varies && !self.complement,
+            )?;
         }
 
         // when surface can be constructed as a ruled surface (linear center and rail curves)
@@ -4071,6 +4090,34 @@ pub struct RailSurface<'a> {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    /// A fixed ball has a vanishing arc angle at the tip. A shrinking
+    /// ball can keep a finite angle all the way to its last section.
+    #[test]
+    fn a_point_section_takes_the_limiting_weight_of_its_circle() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let tip = p(0., 20., 5.);
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let circle =
+            BSplineCurve::create_circle_segment(3, &frame, 1., 0., 45., NurbCircleParam::Quadratic)
+                .unwrap();
+        let form = ControlPointForm::EuclideanRational;
+        let (_, middle) = circle.control_point(form, 1).unwrap();
+        assert!(middle < 1.);
+        for (fixed, weight) in [(true, 1.), (false, middle)] {
+            let point = BSplineCurve::create_point_curve(tip).unwrap();
+            let mut sections = [point, circle.clone()];
+            collapse_point_sections(&mut sections, &[0., 1.], fixed).unwrap();
+            let [end, _] = sections;
+            assert_eq!(end.number_control_points().unwrap(), 3);
+            let (pole, w) = end.control_point(form, 1).unwrap();
+            assert_eq!(w, weight);
+            if fixed {
+                assert_eq!(pole, tip);
+            }
+        }
+    }
 
     /// Fork 66b02de (the rail end-span knots: `SER( pRail2->InsertOneKnot(..) )`): the
     /// second rail runs over another parameter range, so the first rail's span middle

@@ -27737,6 +27737,70 @@ fn a_tangent_grid_round_between_two_branches_keeps_its_trims() {
     assert_same_slot_trims(r, with_rim(false), with_rim(true));
 }
 
+fn check_taper_normals(cut: &Body, floor: f64, r: f64) -> solidcore_record::brep::Brep {
+    let (record, order) = cut.to_record().unwrap();
+    // The floor and both sides of the tool are tangent at the bottom of
+    // the cut. Check the narrowing rounds along both rails,
+    // where a closed body alone does not catch a crease.
+    let tip = Vec3::new(0., 25. - floor, 5.);
+    let ends: Vec<_> = record
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            e.vertices
+                .iter()
+                .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
+                .then_some(i)
+        })
+        .collect();
+    assert!(ends.len() >= 4);
+    let angle = 0.5_f64;
+    let report = cut
+        .continuity_report(
+            &order,
+            &ends,
+            65,
+            solidcore_ops::continuity::ContinuityTolerances {
+                gap_mm: 1e-3,
+                angle_rad: angle.to_radians(),
+                curvature_per_mm: 0.,
+                curvature_change_per_mm2: 0.,
+                curvature_change_rate_per_mm3: 0.,
+            },
+        )
+        .unwrap();
+    assert!(report.unmeasured.is_empty());
+    assert_eq!(report.seams.len(), ends.len());
+    for seam in report.seams {
+        let interior: Vec<_> = seam
+            .stations
+            .iter()
+            .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
+            .collect();
+        assert_eq!(interior.len(), 63);
+        let peak = interior
+            .iter()
+            .map(|s| s.normal_angle_deg)
+            .fold(0., f64::max);
+        assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
+    }
+    record
+}
+
+/// The largest normal turn is between sections, away from the point.
+/// Both orders of the support radii can give a closed but creased solid.
+#[test]
+fn a_tangent_grid_round_holds_its_normal_between_sections() {
+    all_fixes();
+    for (floor, nose, r) in [(5., 2., 0.005), (3., 4., 0.005), (5., 4.5, 0.008)] {
+        let cut = round_slot_at(floor, nose, r, |_, _| {});
+        let record = check_taper_normals(&cut, floor, r);
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// A horizontal floor round (axis y=20, z=10) meets the rounded end
 /// of a slot at (4,25,9). Its distance from the axis is sqrt(26).
 /// Below r=sqrt(26)-5 the contact crosses the flat side. Above it the
@@ -27757,53 +27821,7 @@ fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
         (0.2, true),
     ] {
         let cut = round_slot_floor(r, reverse);
-        let (record, order) = cut.to_record().unwrap();
-        // The floor and both sides of the tool are tangent at the bottom of
-        // the cut. Check the narrowing rounds just before that singular point,
-        // where a closed body alone does not catch a crease.
-        let tip = Vec3::new(0., 20., 5.);
-        let ends: Vec<_> = record
-            .edges
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                e.vertices
-                    .iter()
-                    .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
-                    .then_some(i)
-            })
-            .collect();
-        assert!(ends.len() >= 4);
-        let angle = 0.5_f64;
-        let report = cut
-            .continuity_report(
-                &order,
-                &ends,
-                65,
-                solidcore_ops::continuity::ContinuityTolerances {
-                    gap_mm: 1e-3,
-                    angle_rad: angle.to_radians(),
-                    curvature_per_mm: 0.,
-                    curvature_change_per_mm2: 0.,
-                    curvature_change_rate_per_mm3: 0.,
-                },
-            )
-            .unwrap();
-        assert!(report.unmeasured.is_empty());
-        assert_eq!(report.seams.len(), ends.len());
-        for seam in report.seams {
-            let interior: Vec<_> = seam
-                .stations
-                .iter()
-                .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
-                .collect();
-            assert_eq!(interior.len(), 63);
-            let peak = interior
-                .iter()
-                .map(|s| s.normal_angle_deg)
-                .fold(0., f64::max);
-            assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
-        }
+        let record = check_taper_normals(&cut, 5., r);
         let y = 20. + ((5. + r).powi(2) - 1.).sqrt();
         let (xc, yc) = if y < 25. {
             (4., y)
