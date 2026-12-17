@@ -27734,8 +27734,21 @@ fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
 fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
     all_fixes();
     let crossing = 26_f64.sqrt() - 5.;
-    for r in [0.099, crossing, 0.0991] {
-        let cut = round_slot_floor(r, false);
+    for (r, reverse) in [
+        (0.0989, false),
+        (crossing - 1.99e-5, false),
+        (0.099, false),
+        (0.099005, false),
+        (0.09901, false),
+        (crossing, false),
+        (0.09903, false),
+        (0.09903, true),
+        (crossing + 2e-5, false),
+        (0.09905, false),
+        (0.0991, false),
+        (0.245, false),
+    ] {
+        let cut = round_slot_floor(r, reverse);
         let (record, order) = cut.to_record().unwrap();
         let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
         // Intersect the offset floor with the two coordinate planes of
@@ -27767,6 +27780,38 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
                         .any(|v| Vec3::from(v.point).distance(p) <= v.tolerance),
                     "r={r}: missing vertex at {p:?}"
                 );
+            }
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// A crossing closer than the part resolution has one topological
+/// vertex. Its two predicted contacts must both be within that zone.
+#[test]
+fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    for r in [crossing - 1e-6, 0.09902, crossing + 1e-6] {
+        let cut = round_slot_floor(r, true);
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        for sign in [-1., 1.] {
+            let at = Vec3::new(4. * sign, 25., 9.);
+            let common = record
+                .vertices
+                .iter()
+                .find(|v| Vec3::from(v.point).distance(at) < 1e-6)
+                .expect("common grid vertex");
+            for p in [at + Vec3::new(0., dy, 0.), at + Vec3::new(0., 0., dz)] {
+                assert!(Vec3::from(common.point).distance(p) <= common.tolerance);
+                assert!(ends
+                    .iter()
+                    .flatten()
+                    .any(|&v| Vec3::from(v).distance(p) < 1e-5));
             }
         }
         let (read, _) = Body::from_record(&record, true).unwrap();

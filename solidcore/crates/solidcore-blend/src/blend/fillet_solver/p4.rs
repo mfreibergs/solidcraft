@@ -2476,7 +2476,7 @@ fn c3_trace_start(
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
 
     let solver = ops.solver();
-    st.trace.approx_tol_3d = solver.this_approx_tol_3d();
+    st.trace.approx_tol_3d = solver.trace_tol();
     st.trace.angle_tol = solver.this_ang_tol_rad();
     // intersection trace start direction
     st.trace.dir = st.pv_start[1];

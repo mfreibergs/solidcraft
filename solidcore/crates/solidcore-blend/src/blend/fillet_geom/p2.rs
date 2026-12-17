@@ -791,7 +791,8 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
 /// parameters, which name a point of the replaced offset, not of its new one; at a Join the
 /// two blends share one section, so the other blend's ball centre, dropped on each of `g`'s
 /// offsets' surfaces, gives parameters on both. `None` where `start` is a ball of `g`'s offsets
-/// already (each offset's point at its parameters the same, within `tol`), where `other` has no
+/// already, except at a pending grid rollover where the old section can
+/// still be close to both offsets but miss the new side edge. Where `other` has no
 /// such ball at `v`, or where its centre is not on both of `g`'s offsets: nothing is changed.
 ///
 /// # Errors
@@ -818,7 +819,7 @@ fn seed_from_joined_ball(
         let [a, b] = points;
         Ok((a.distance(b) <= tol).then(|| a + (b - a) * 0.5))
     };
-    if centre_of(g, start)?.is_some() {
+    if !fb.fillet_vertex(v)?.awaits_grid_rollover && centre_of(g, start)?.is_some() {
         return Ok(None);
     }
     let Some(vu) = fb.vu_at_rail_end(v, Some(other), None, None)? else {
@@ -4824,7 +4825,8 @@ impl FilletBrep {
                 let ivl = edge::interval(target, e)?;
                 // At the shared vertex the two rail ends already meet.
                 // There is no interval on the continuation to roll over.
-                let at_grid = contact.distance(vertex::point(target, join.grid)?) <= EFF_ZERO;
+                let at_grid = join.shared
+                    && contact.distance(vertex::point(target, join.grid)?) <= target.tolerance();
                 if at_grid {
                     let (a, b) = edge::start_end_vertices(target, e)?;
                     if a == Some(join.grid) {
