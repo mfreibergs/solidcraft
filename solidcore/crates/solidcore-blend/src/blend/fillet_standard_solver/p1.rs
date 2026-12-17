@@ -3068,11 +3068,13 @@ fn section_mut<'a>(
 /// At the end of a constant-radius round that narrows to a point, the two rails
 /// can be quite straight even where the arc between them changes rapidly. The
 /// knots from the rails alone then leave the skin's first interior row off the
-/// limiting tangent plane. Give the skin sections up to the point where even a
-/// straight chord approximates the circle within the requested tolerance.
+/// limiting tangent plane. At small radii a chord can meet the positional
+/// tolerance and still make a large angle with the tangent at its ends.
 ///
 /// The chord of a circle of radius r and sagitta h has length squared
-/// 4h(2r - h). Knot insertion preserves both rail curves.
+/// 4h(2r - h). Its angle to the end tangent is half the angle subtended
+/// at the centre, so a turn of at most a requires length <= 2r sin(a).
+/// Knot insertion preserves both rail curves.
 fn refine_point_span(
     rail1: &mut BSplineCurve,
     rail2: &mut BSplineCurve,
@@ -3084,7 +3086,9 @@ fn refine_point_span(
     if radius <= tol {
         return Ok(());
     }
-    let chord = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
+    let position = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
+    let tangent = 2.0 * radius * crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
+    let chord = position.min(tangent);
     loop {
         let n = knots.len();
         let (end, near) = if at_start {
@@ -3093,10 +3097,21 @@ fn refine_point_span(
             (sub(n, 1, OP_CIRC)?, sub(n, 2, OP_CIRC)?)
         };
         let t = knot(knots, near, OP_CIRC)?;
-        if rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?) <= chord {
+        let width = rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?);
+        if width <= chord {
             return Ok(());
         }
         let mid = f64::midpoint(knot(knots, end, OP_CIRC)?, t);
+        // cross_section_at would turn this station into a second
+        // point section. It cannot supply an arc tangent at that scale.
+        if width <= position
+            && rail1
+                .evaluate_point(mid)?
+                .distance(rail2.evaluate_point(mid)?)
+                < tol
+        {
+            return Ok(());
+        }
         rail1.insert_one_knot(mid, 1)?;
         rail2.insert_one_knot(mid, 1)?;
         *knots = rail1.knots(None)?.0;

@@ -27656,7 +27656,18 @@ fn round_slot_floor(r: f64, reverse: bool) -> Body {
 #[test]
 fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
     all_fixes();
-    for (r, reverse) in [(0.09_f64, false), (0.098, false), (0.1, false), (0.2, true)] {
+    for (r, reverse) in [
+        (0.010_f64, false),
+        (0.011, true),
+        (0.012, false),
+        (0.013, true),
+        (0.014, false),
+        (0.015, true),
+        (0.09, false),
+        (0.098, false),
+        (0.1, false),
+        (0.2, true),
+    ] {
         let cut = round_slot_floor(r, reverse);
         let (record, order) = cut.to_record().unwrap();
         // The floor and both sides of the tool are tangent at the bottom of
