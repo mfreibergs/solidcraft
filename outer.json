@@ -1,0 +1,132 @@
+{
+  "commands": [
+    {
+      "command": "solid.box",
+      "params": {
+        "name": "Block",
+        "body_name": "Body",
+        "operation": "new",
+        "corner": [
+          0,
+          0,
+          0
+        ],
+        "length": 60,
+        "width": 40,
+        "height": 30
+      }
+    },
+    {
+      "command": "solid.box",
+      "params": {
+        "name": "Shelf",
+        "operation": "cut",
+        "corner": [
+          25,
+          -1,
+          12
+        ],
+        "length": 36,
+        "width": 42,
+        "height": 19
+      }
+    },
+    {
+      "command": "solid.cylinder",
+      "params": {
+        "name": "Port",
+        "operation": "cut",
+        "base": [
+          2.5,
+          12,
+          47.32050807568877
+        ],
+        "axis": [
+          0.5,
+          0,
+          -0.8660254037844386
+        ],
+        "radius": 3,
+        "height": 75
+      }
+    },
+    {
+      "command": "solid.cylinder",
+      "params": {
+        "name": "Second",
+        "operation": "cut",
+        "base": [
+          2.5,
+          28,
+          47.32050807568877
+        ],
+        "axis": [
+          0.5,
+          0,
+          -0.8660254037844386
+        ],
+        "radius": 3,
+        "height": 75
+      }
+    },
+    {
+      "command": "solid.fillet",
+      "params": {
+        "name": "Finish",
+        "edges": [
+          [
+            25,
+            5,
+            12
+          ],
+          [
+            25,
+            35,
+            12
+          ]
+        ],
+        "tangent_chain": false,
+        "fit": "exact",
+        "radius": 1.5
+      }
+    },
+    {
+      "command": "inspect.classify_points",
+      "params": {
+        "body": "Body",
+        "points": [
+          [
+            25.225,
+            5,
+            12.225
+          ],
+          [
+            25.225,
+            20,
+            12.225
+          ],
+          [
+            25.225,
+            35,
+            12.225
+          ],
+          [
+            25.63,
+            5,
+            12.63
+          ],
+          [
+            25.63,
+            20,
+            12.63
+          ],
+          [
+            25.63,
+            35,
+            12.63
+          ]
+        ]
+      }
+    }
+  ]
+}
