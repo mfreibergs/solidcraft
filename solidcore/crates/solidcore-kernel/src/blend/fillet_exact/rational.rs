@@ -1495,7 +1495,7 @@ pub fn rational_spine_parts(
         }
     }
     if arc {
-        let mut sections = cps.chunks_exact_mut(nv);
+        let mut sections = cps.chunks_exact_mut(3);
         if let Some(first) = sections.next() {
             cylinder_node(blend, first)?;
         }
