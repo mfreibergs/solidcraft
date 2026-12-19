@@ -30450,7 +30450,16 @@ fn round_slot_floor(r: f64, reverse: bool) -> Body {
 }
 
 fn round_slot_floor_selection(r: f64, select: impl FnOnce(&Body, &mut Vec<usize>)) -> Body {
-    let (cut, mut edges) = slot_floor_chain();
+    round_slot_at(5., 4., r, select)
+}
+
+fn round_slot_at(
+    floor: f64,
+    nose_radius: f64,
+    r: f64,
+    select: impl FnOnce(&Body, &mut Vec<usize>),
+) -> Body {
+    let (cut, mut edges) = slot_floor_chain(floor, nose_radius);
     select(&cut, &mut edges);
     let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; edges.len()]);
@@ -30460,7 +30469,7 @@ fn round_slot_floor_selection(r: f64, select: impl FnOnce(&Body, &mut Vec<usize>
 
 /// The slot cut through a rounded floor, and the six edges of its
 /// floor's tangent chain, in chain order.
-fn slot_floor_chain() -> (Body, Vec<usize>) {
+fn slot_floor_chain(floor: f64, nose_radius: f64) -> (Body, Vec<usize>) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -30468,23 +30477,39 @@ fn slot_floor_chain() -> (Body, Vec<usize>) {
         .unwrap()
         .unwrap();
     let e = edge_at(&body, [0., 25., 5.]);
-    blend(&body, Blend::Round, &[e], &[5.], &[], Corners::Filled).unwrap();
-    let tool = make_box([-4., 17., 5.], [8., 12., 16.]).unwrap();
-    let nose = [-4., 4.].map(|x| edge_at(&tool, [x, 29., 12.]));
-    blend(&tool, Blend::Round, &nose, &[4.], &[], Corners::Filled).unwrap();
-    let bottom = edge_at(&tool, [4., 20., 5.]);
+    blend(&body, Blend::Round, &[e], &[floor], &[], Corners::Filled).unwrap();
+    let tool = make_box(
+        [-nose_radius, 17., 5.],
+        [2. * nose_radius, 8. + nose_radius, 16.],
+    )
+    .unwrap();
+    let nose = [-nose_radius, nose_radius].map(|x| edge_at(&tool, [x, 25. + nose_radius, 12.]));
+    blend(
+        &tool,
+        Blend::Round,
+        &nose,
+        &[nose_radius],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let bottom = edge_at(&tool, [nose_radius, 20., 5.]);
     let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
     blend(
         &tool,
         Blend::Round,
         &chain.members,
-        &[4.],
+        &[nose_radius],
         &[],
         Corners::Filled,
     )
     .unwrap();
     let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
-    let picks = [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
+    // The (0.6, 0.8) direction on the tool cylinder fixes the height
+    // of both picks. Intersect that plane with the floor cylinder.
+    let rise = 0.2 * nose_radius;
+    let y = 25. - floor + (floor.powi(2) - (floor - rise).powi(2)).sqrt();
+    let picks = [-0.6 * nose_radius, 0.6 * nose_radius].map(|x| edge_at(&cut, [x, y, 5. + rise]));
     let edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
         .unwrap()
         .members;
@@ -30675,7 +30700,7 @@ fn blend_per_edge(cut: &Body, picks: &[(usize, f64, Section)]) -> Body {
 #[test]
 fn a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer() {
     all_fixes();
-    let (cut, chain) = slot_floor_chain();
+    let (cut, chain) = slot_floor_chain(5., 4.);
     // The front bottom edge, far from the slot and its floor.
     let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
     for r in [0.010, 0.099005, 0.0991] {
@@ -30700,7 +30725,7 @@ fn a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer() {
 #[test]
 fn a_disjoint_chamfer_and_the_grid_chain_each_build_alone_per_edge() {
     all_fixes();
-    let (cut, chain) = slot_floor_chain();
+    let (cut, chain) = slot_floor_chain(5., 4.);
     let chamfer = blend_per_edge(&cut, &[(edge_at(&cut, [0., 10., 0.]), 1., Section::Linear)]);
     assert!(chamfer.check(CheckLevel::All).unwrap().is_valid());
     for r in [0.010, 0.099005, 0.0991] {
@@ -30744,7 +30769,7 @@ fn a_disjoint_chamfer_and_the_grid_round_both_survive_their_mixed_call() {
     }
     all_fixes();
     let r = 0.099005;
-    let (cut, chain) = slot_floor_chain();
+    let (cut, chain) = slot_floor_chain(5., 4.);
     let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
     let rounds: Vec<_> = chain.iter().map(|&e| (e, r, Section::Circular)).collect();
     let mixed = blend_per_edge(&cut, &[rounds.as_slice(), &[chamfer]].concat());
@@ -31037,6 +31062,46 @@ fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
         }
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// At a shallow grid crossing the rail first passes through the zone
+/// of the vertex, then crosses the seam at a distinct point. The
+/// centre lies on the offset floor at y = 25. Project that centre
+/// back onto the nose and check the actual trim on each side.
+#[test]
+fn a_tangent_grid_round_crosses_the_edge_after_passing_the_vertex() {
+    all_fixes();
+    for (floor, nose, r) in [
+        (4_f64, 3.8_f64, 0.005_f64),
+        (4., 3.8, 4_f64.hypot(0.2) - 4. + 0.000020),
+        (5., 4.5, 5_f64.hypot(0.5) - 5. + 0.000005),
+    ] {
+        let dz = (floor - nose - (r * (2. * floor + r)).sqrt()) * nose / (nose + r);
+        let x = (nose.powi(2) - dz.powi(2)).sqrt();
+        let body = round_slot_at(floor, nose, r, |_, _| {});
+        let (record, order) = body.to_record().unwrap();
+        let ends = body.edge_samples(&order, &[0., 1.]).unwrap();
+        for sign in [-1., 1.] {
+            let at = Vec3::new(sign * x, 25., 5. + nose + dz);
+            assert!(
+                ends.iter()
+                    .flatten()
+                    .any(|&v| Vec3::from(v).distance(at) < 1e-6),
+                "R{r}: missing crossing at {at:?}"
+            );
+            assert!(
+                record
+                    .vertices
+                    .iter()
+                    .any(|v| Vec3::from(v.point).distance(at) <= v.tolerance),
+                "R{r}: no vertex at {at:?}"
+            );
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+        let reversed = round_slot_at(floor, nose, r, |_, edges| edges.reverse());
+        assert_same_slot_trims(r, body, reversed);
     }
 }
 
