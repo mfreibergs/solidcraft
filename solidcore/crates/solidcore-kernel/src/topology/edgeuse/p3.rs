@@ -4492,11 +4492,31 @@ pub fn edge_faces_within(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<bo
         let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() else {
             continue;
         };
-        let bound = match trim.kind() {
-            CurveKind::Line(line) => line_trim_bound(k, b, eu, line, tol, [tol; 2])?,
-            _ => trim_deviation_bound(k, b, eu, trim, tol, [tol; 2], None)?,
+        // A straight UV trim need not be on a plane. Bound its analytic
+        // evaluation against the NURB on the actual support, then spend
+        // only the remaining distance on the whole trim/edge comparison.
+        let owned;
+        let (trim, limit) = if let CurveKind::Line(line) = trim.kind() {
+            use crate::query::curve_surface_gap::{
+                line_evaluation_slack, uv_line_slack_on_surface,
+            };
+            let Some((_, surface)) = trim_pair_surface(b, eu)? else {
+                return Ok(false);
+            };
+            let Some(d) = line_evaluation_slack(line, true) else {
+                return Ok(false);
+            };
+            let nurb = line.base_with_nurb()?.into_owned();
+            let Some(slack) = uv_line_slack_on_surface(k, &surface, nurb.control_points()?, d)?
+            else {
+                return Ok(false);
+            };
+            owned = Curve::from(nurb);
+            (&owned, crate::geom::certified::next_down(tol - slack))
+        } else {
+            (trim, tol)
         };
-        if !bound.is_some_and(|g| g <= tol) {
+        if limit <= 0. || !trim_deviation_within(k, b, eu, trim, tol, limit)? {
             return Ok(false);
         }
         checked = true;

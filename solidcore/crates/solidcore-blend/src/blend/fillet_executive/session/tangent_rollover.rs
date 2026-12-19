@@ -64,13 +64,13 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::query::api_queries::face_normal_at_uv;
+use crate::query::face::p1::proved_uv_box;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p1 as face_p1;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
@@ -2999,7 +2999,8 @@ fn rail_on_edge(
 /// Whether the rail edge `rail` of the fillet B-rep `pseudo` lies on face `face` of `target`:
 /// a point of it (its middle, dropped on the face's surface) classifies on the face, its trimmed
 /// ends lie on the face (or its boundary), and the rail is farther than `fit + 2 zone` from every
-/// other face across an edge of the face ([`rail_clear_of`]). Where a trimmed end terminates on an
+/// other face across an edge of the face ([`rail_clear_of`]), each bounded over a UV box proved to
+/// hold it ([`proved_uv_box`]), else over its UV domain. Where a trimmed end terminates on an
 /// adjacent face `other` (other than `orig_face`, the narrow face the rail rolled off of), the
 /// rail must leave `other` strictly into `face`'s interior within a small end inset and stay
 /// farther than `fit + 2 zone` from `other` over the entire interior between insets
@@ -3100,8 +3101,13 @@ fn rail_within_face(
         tolerance,
         gap,
     };
+    // Make any missing trims on one scratch copy for this rail.
+    let mut scratch: Option<Brep> = None;
     for other in others {
-        let bound_box = trimmed_box(k, target, other)?;
+        // A split wall can keep the whole wall's UV domain. A trim ending on
+        // its boundary can round just outside it. Use a certified enclosure
+        // of the face so this rounding cannot discard the tighter bound.
+        let bound_box = proved_uv_box(k, &*target, other, &mut scratch)?;
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
             continue;
         }
@@ -3109,7 +3115,9 @@ fn rail_within_face(
             continue;
         }
         if let Some(vertex) = grid.filter(|_| Some(other) == orig_face) {
-            if grid_departure(target, &ctx, vertex, middle, &pieces)? {
+            // F's trims where `proved_uv_box` made them: `target` keeps none it lacked
+            let trims_on = scratch.as_ref().unwrap_or(&*target);
+            if grid_departure(trims_on, &ctx, vertex, middle, &pieces)? {
                 continue;
             }
         }
@@ -3958,44 +3966,6 @@ fn rail_clear_of(
     gap: f64,
 ) -> Result<bool> {
     rail_clear_of_within(k, target, face, None, pieces, gap)
-}
-
-/// The UV box of `face`'s trims where the face lies on a plane or a circular cylinder: its
-/// points lie inside that box there, as neither surface has a singular point a face could hold
-/// inside its loops without an edge, and a face that wraps round a cylinder has its seam's
-/// edge (or its two rims) span the whole period. `None` for any other surface, for trims whose
-/// box is not inside the face's UV domain, or for trims that cannot be read: the face's UV
-/// domain bounds it then. A face split from a larger one keeps that face's domain (each piece
-/// of a cylinder split along a rim keeps the whole height, #3465), and a bound over that domain
-/// is the distance to the whole surface there, the other piece's points included.
-///
-/// # Errors
-/// Those of the face lookup; a cancellation.
-fn trimmed_box(k: &Kernel, target: &mut Brep, face: FaceId) -> Result<Option<Extent2d>> {
-    let record = target.face(face)?;
-    let simple = match record.surface.as_ref().map(Surface::kind) {
-        Some(SurfaceKind::Plane(_)) => true,
-        Some(SurfaceKind::Cone(c)) => c.is_cylinder(),
-        _ => false,
-    };
-    if !simple {
-        return Ok(None);
-    }
-    let domain = record.uv_domain;
-    let Some(found) = probe(face_p1::calculate_uv_domain_from_uv_trim_curves(
-        k, target, face, false, false, false,
-    ))?
-    else {
-        return Ok(None);
-    };
-    let (lo, hi) = (found.domain.min(), found.domain.max());
-    let inside = lo.x <= hi.x
-        && lo.y <= hi.y
-        && lo.x >= domain.min().x
-        && lo.y >= domain.min().y
-        && hi.x <= domain.max().x
-        && hi.y <= domain.max().y;
-    Ok(inside.then_some(found.domain))
 }
 
 /// [`rail_clear_of`] with `face` bounded over `uv_box`, or over its own UV domain where `None`.
@@ -5790,6 +5760,14 @@ mod tests {
         assert!(!plane_hull_behind_seam(&wall, &tri, &above, f64::NAN));
     }
 
+    /// `b` as the grid's proof in [`rail_within_face`] reads it: the copy [`proved_uv_box`]
+    /// makes `face`'s missing trims on, else `b` itself (its trims complete).
+    fn grid_trims(k: &Kernel, b: Brep, face: FaceId) -> Brep {
+        let mut scratch = None;
+        proved_uv_box(k, &b, face, &mut scratch).unwrap();
+        scratch.unwrap_or(b)
+    }
+
     /// The face of `b` all of whose vertices have coordinate `axis` (0 x, 1 y, 2 z) at `value`.
     fn face_at(b: &Brep, axis: usize, value: f64) -> FaceId {
         b.faces()
@@ -5805,7 +5783,7 @@ mod tests {
 
     /// A box's top T as the face rolled onto and its front F as the original face, their edge
     /// the seam and the grid at its start, F's trims made as `rail_within_face` makes them
-    /// before the grid's proof (`trimmed_box`). A rail on T departs the seam with F in the
+    /// before the grid's proof (`grid_trims`). A rail on T departs the seam with F in the
     /// separating plane (its middle on T), and one above T with F behind it: both proved. A
     /// rail standing through F halfway down departs the seam as well (`departs_line` alone
     /// accepted it), but F lies on its side: refused, so F takes the usual clearance checks
@@ -5816,7 +5794,7 @@ mod tests {
         use crate::primitive::api_primitives::{create_box, create_cylinder};
         use crate::topology::face::p2 as fp2;
         let mut k = Kernel::default();
-        let mut b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for f in b.faces().ids().collect::<Vec<_>>() {
             for v in face_vertices(&b, f).unwrap() {
@@ -5835,7 +5813,7 @@ mod tests {
             .unwrap();
         let grid = edge::start_end_vertices(&b, seam).unwrap().0.unwrap();
         let uses = edge::edgeuses(&b, seam, None, None).unwrap();
-        trimmed_box(&k, &mut b, front).unwrap();
+        let b = grid_trims(&k, b, front);
         let tol = b.tolerance();
         let margin = tol + edge::tolerance(&b, seam).unwrap();
         let surface = fp2::surface(&b, top).unwrap().unwrap();
@@ -5939,7 +5917,7 @@ mod tests {
         use crate::primitive::api_primitives::create_box;
         use crate::topology::vertex;
         let mut k = Kernel::default();
-        let mut b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for v in b.vertices().ids() {
             let p = vertex::point(&b, v).unwrap();
@@ -5957,7 +5935,7 @@ mod tests {
         let (Some(grid), Some(far)) = edge::start_end_vertices(&b, seam).unwrap() else {
             panic!("a box's edge has two ends");
         };
-        trimmed_box(&k, &mut b, front).unwrap();
+        let b = grid_trims(&k, b, front);
         let corner = vertex::point(&b, grid).unwrap();
         let run = vertex::point(&b, far).unwrap() - corner;
         let margin = b.tolerance() + edge::tolerance(&b, seam).unwrap();
@@ -6060,6 +6038,38 @@ mod tests {
         assert_eq!(check(&[contact, at(4., 2.), at(8., close)]), refused);
         assert_eq!(check(&[contact, at(4., close), at(8., 2.)]), refused);
         assert_eq!(check(&[at(0., 2.), at(4., 2.), at(8., close)]), refused);
+    }
+
+    /// The grid's proof reads F's trims where [`rail_within_face`] has them made. `create_box`
+    /// makes every face's trims, so F's are cleared (`clear_uv_trim_curves`, as faces made
+    /// from trimming curves are left): the proof refuses there a rail on T it proves on the box
+    /// as built and on the copy [`proved_uv_box`] makes them on (the controls); the body
+    /// itself, the caller's target, is left without them.
+    #[test]
+    fn the_grid_proof_reads_the_trims_made_on_the_scratch_copy() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::trimming_tools::{clear_uv_trim_curves, face_uv_curves_present};
+        let s = top_seam();
+        let at = |run: f64, off: f64| s.corner + s.along * run + s.inward * off;
+        let (rail, middle) = ([at(0., 0.5 * s.margin), at(4., 2.), at(8., 2.)], at(4., 2.));
+        assert_eq!(top_departs(&s, false, &rail, middle), (true, true));
+        let mut k = Kernel::default();
+        let mut built = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        assert_eq!(face_at(&built, 1, s.corner.y), s.front);
+        assert!(face_uv_curves_present(&built, s.front).unwrap());
+        clear_uv_trim_curves(&mut built, s.front).unwrap();
+        let target = TopSeam { b: built, ..s };
+        assert!(!face_uv_curves_present(&target.b, target.front).unwrap());
+        assert_eq!(top_departs(&target, false, &rail, middle), (true, false));
+        let mut scratch = None;
+        proved_uv_box(&k, &target.b, target.front, &mut scratch).unwrap();
+        assert!(!face_uv_curves_present(&target.b, target.front).unwrap());
+        let made = TopSeam {
+            b: scratch.unwrap(),
+            ..target
+        };
+        assert!(face_uv_curves_present(&made.b, made.front).unwrap());
+        assert_eq!(top_departs(&made, false, &rail, middle), (true, true));
     }
 
     /// Review item 19 against an original wall tilted toward the terminal leg: a sharp leg on
