@@ -2462,6 +2462,11 @@ fn grid_rail(
     (fb, e)
 }
 
+/// The boundary a [`grid_rail`]'s Join shares with the face beyond: its seam S.
+fn seam_boundary() -> impl Fn(&FilletVertex) -> Result<Option<EdgeId>> {
+    |_: &FilletVertex| Ok(Some(EdgeId::from_index(3)))
+}
+
 /// A rail's interval middles, the classes of each interval's end but the last's (where
 /// `find_rollover_side_edge` reads the side edge) and their parameters.
 fn shape(fb: &FilletBrep, e: EdgeId) -> (Vec<PointClassType>, Vec<PointClassType>, Vec<f64>) {
@@ -2505,7 +2510,7 @@ fn a_grid_crossing_is_kept_where_the_rail_leaves_its_face_again_at_its_far_end()
         ),
     ] {
         let (mut fb, e) = grid_rail(&k, &mids, touch, on_target(grid), Some(at_end));
-        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        resolve_grid_crossing(&mut fb, e, grid, seam_boundary()).unwrap();
         join_intervals_on_face(&mut fb, e).unwrap();
         let (kinds, ends, at) = shape(&fb, e);
         assert_eq!(kinds, [P::Unknown, P::Face, P::Unknown], "at_end {at_end}");
@@ -2546,7 +2551,7 @@ fn a_three_interval_grid_crossing_keeps_its_crossing_in_either_order() {
         ),
     ] {
         let (mut fb, e) = grid_rail(&k, &mids, touch, on_target(grid), Some(at_end));
-        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        resolve_grid_crossing(&mut fb, e, grid, seam_boundary()).unwrap();
         join_intervals_on_face(&mut fb, e).unwrap();
         assert_eq!(
             shape(&fb, e),
@@ -2586,7 +2591,7 @@ fn a_vertex_touch_that_is_not_the_joins_crossing_is_left_as_classified() {
     ] {
         let (mut fb, e) = grid_rail(&k, mids, touch, on_target(vertex), awaits);
         let before = shape(&fb, e);
-        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        resolve_grid_crossing(&mut fb, e, grid, seam_boundary()).unwrap();
         assert_eq!(shape(&fb, e), before, "{mids:?} touching at {touch}");
     }
 }
@@ -2611,7 +2616,7 @@ fn a_vertex_only_grid_touch_is_left_as_classified_with_or_without_a_far_departur
     ] {
         let (mut fb, e) = grid_rail(&k, mids, touch, on_target(grid), Some(at_end));
         let before = shape(&fb, e);
-        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        resolve_grid_crossing(&mut fb, e, grid, seam_boundary()).unwrap();
         join_intervals_on_face(&mut fb, e).unwrap();
         assert_eq!(shape(&fb, e), before, "{mids:?} touching at {touch}");
         let [start, end] = fb.brep().edge(e).unwrap().vertices;
@@ -2655,11 +2660,109 @@ fn a_vertex_only_grid_touch_is_left_as_classified_with_or_without_a_far_departur
         (&[P::Unknown, P::Face, P::Edge, P::Unknown][..], 3, true),
     ] {
         let (mut fb, e) = grid_rail(&k, mids, touch, on_target(grid), Some(at_end));
-        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        resolve_grid_crossing(&mut fb, e, grid, seam_boundary()).unwrap();
         join_intervals_on_face(&mut fb, e).unwrap();
         let (kinds, ends, _) = shape(&fb, e);
         assert_eq!(kinds, [P::Unknown, P::Face, P::Unknown], "at_end {at_end}");
         assert_eq!(ends, [P::Edge, P::Edge], "at_end {at_end}");
+    }
+}
+
+/// The real support's boundary at a box corner: of the corner's three edges only the one
+/// between support A and face beyond B ([`grid_boundary`]) carries the Join's crossing. A
+/// touch, stretch and crossing of that edge is kept, and the Join interval is then bounded
+/// by it, the edge the rollover walk reads. The same crossing of A's other edge there is
+/// left as classified, as is one where the Join names A itself (no boundary shared with it).
+#[test]
+fn a_grid_crossing_is_kept_only_across_the_boundary_shared_with_the_face_beyond() {
+    use super::super::{grid_boundary, resolve_grid_crossing};
+    use crate::blend::fillet_classification::FilletBody;
+    use crate::topology::{edge, vertex};
+    use PointClassType as P;
+    let mut k = Kernel::default();
+    let target =
+        crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap();
+    let corner = target.vertices().ids().next().unwrap();
+    let at_corner = vertex::edges(&target, corner, None).unwrap();
+    assert_eq!(at_corner.len(), 3);
+    let shared = at_corner[0];
+    let faces = edge::faces(&target, shared, None).unwrap();
+    let (a, b) = (faces[0], faces[1]);
+    let on = |e: EdgeId, f: FaceId| edge::edgeuse_of_face(&target, e, Some(f)).unwrap();
+    let other = *at_corner
+        .iter()
+        .find(|&&e| e != shared && on(e, a).is_some())
+        .unwrap();
+    let beyond = on(shared, b).unwrap();
+    let support = on(other, a).unwrap();
+    for at_end in [false, true] {
+        let (mids, touch, cross) = if at_end {
+            ([P::Face, P::Edge, P::Unknown], 2, 1)
+        } else {
+            ([P::Unknown, P::Edge, P::Face], 1, 2)
+        };
+        for (named, join_on, kept) in [
+            (shared, beyond, true),
+            (other, beyond, false),
+            (shared, support, false),
+        ] {
+            let case = format!("at_end {at_end}, crossing {named:?}, Join on {join_on:?}");
+            let (mut fb, e) = grid_rail(&k, &mids, touch, on_target(corner), Some(at_end));
+            let crossing = FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(named));
+            let classified = fb.fillet_edge_mut(e).unwrap();
+            let cc = classified.curve_class.as_mut().unwrap();
+            for (i, its_end) in [(cross - 1, true), (cross, false)] {
+                let ivl = cc.at_mut(i).unwrap();
+                let point = if its_end {
+                    &mut ivl.end
+                } else {
+                    &mut ivl.start
+                };
+                point.set_class_object(P::Edge, Some(crossing));
+            }
+            let [start, end] = fb.brep().edge(e).unwrap().vertices;
+            let join = if at_end { end } else { start };
+            fb.fillet_vertex_mut(join)
+                .unwrap()
+                .set_point_class(P::Edgeuse, Some(EntityRef::Edgeuse(join_on)));
+            let witness = grid_boundary(&target, a, corner, fb.fillet_vertex(join).unwrap());
+            assert_eq!(
+                witness.unwrap(),
+                (join_on == beyond).then_some(shared),
+                "{case}"
+            );
+            let before = shape(&fb, e);
+            resolve_grid_crossing(&mut fb, e, corner, |v| grid_boundary(&target, a, corner, v))
+                .unwrap();
+            if !kept {
+                assert_eq!(shape(&fb, e), before, "{case}");
+                continue;
+            }
+            let kinds = if at_end {
+                [P::Face, P::Unknown]
+            } else {
+                [P::Unknown, P::Face]
+            };
+            let at = if at_end { 1.0 } else { 2.0 };
+            assert_eq!(
+                shape(&fb, e),
+                (kinds.to_vec(), vec![P::Edge], vec![at]),
+                "{case}"
+            );
+            // the Join interval's bound on the face side, where the walk reads its edge
+            let cc = fb.fillet_edge(e).unwrap().curve_class().unwrap();
+            let ivls = cc.intervals();
+            let bound = if at_end {
+                ivls.last().unwrap().start
+            } else {
+                ivls.first().unwrap().end
+            };
+            assert_eq!(bound.object(), Some(crossing), "{case}");
+            assert!(
+                fb.fillet_vertex(join).unwrap().awaits_grid_rollover,
+                "{case}"
+            );
+        }
     }
 }
 

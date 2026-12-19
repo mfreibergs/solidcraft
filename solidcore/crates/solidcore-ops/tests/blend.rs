@@ -30459,7 +30459,17 @@ fn round_slot_at(
     r: f64,
     select: impl FnOnce(&Body, &mut Vec<usize>),
 ) -> Body {
-    let (cut, mut edges) = slot_floor_chain(floor, nose_radius);
+    round_slot_from(floor, nose_radius, r, select, make_box)
+}
+
+fn round_slot_from(
+    floor: f64,
+    nose_radius: f64,
+    r: f64,
+    select: impl FnOnce(&Body, &mut Vec<usize>),
+    make_box: impl Fn([f64; 3], [f64; 3]) -> solidcore_ops::Result<Body>,
+) -> Body {
+    let (cut, mut edges) = slot_floor_chain_from(floor, nose_radius, make_box);
     select(&cut, &mut edges);
     let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false; edges.len()]);
@@ -30470,6 +30480,15 @@ fn round_slot_at(
 /// The slot cut through a rounded floor, and the six edges of its
 /// floor's tangent chain, in chain order.
 fn slot_floor_chain(floor: f64, nose_radius: f64) -> (Body, Vec<usize>) {
+    slot_floor_chain_from(floor, nose_radius, make_box)
+}
+
+/// [`slot_floor_chain`] with every box of its stock built by `make_box`.
+fn slot_floor_chain_from(
+    floor: f64,
+    nose_radius: f64,
+    make_box: impl Fn([f64; 3], [f64; 3]) -> solidcore_ops::Result<Body>,
+) -> (Body, Vec<usize>) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -30925,6 +30944,29 @@ fn check_taper_normals(cut: &Body, floor: f64, r: f64) -> solidcore_record::brep
     record
 }
 
+/// A grid Join moves more than one probe interval. The old section
+/// beside it lies outside the new support and will be cut away. Build
+/// the same stock from primitives and from rectangular extrusions.
+#[test]
+fn a_tangent_grid_join_can_move_past_more_than_one_section() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let extruded = |[x, y, z]: [f64; 3], [w, d, h]: [f64; 3]| {
+        let p = [[x, y, z], [x + w, y, z], [x + w, y + d, z], [x, y + d, z]];
+        let path = [0, 1, 2, 3].map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        });
+        extrude(&path, [0., 0., 1.], h, 0., DraftCorner::default(), true)
+    };
+    for (floor, nose, r) in [(5., 4., 0.5), (3., 2., 0.5), (5., 3., 5_f64.hypot(2.) - 5.)] {
+        let cut = round_slot_from(floor, nose, r, |_, _| {}, extruded);
+        check_taper_normals(&cut, floor, r);
+    }
+    let cut = round_slot_at(5., 4., 0.5, |_, edges| edges.reverse());
+    check_taper_normals(&cut, 5., 0.5);
+}
+
 /// The largest normal turn is between sections, away from the point.
 /// Both orders of the support radii can give a closed but creased solid.
 #[test]
@@ -31076,6 +31118,71 @@ fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
                     .iter()
                     .flatten()
                     .any(|&v| Vec3::from(v).distance(p) < 1e-5));
+            }
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// Both trims on a side end on the shared grid vertex itself, not on a separate vertex
+/// inside its zone: every edge end sampled within 1e-5 of either predicted contact is
+/// recorded on that one vertex. Control: far past the crossing (r = 0.245) the two
+/// contacts end on one vertex each, two different ones, which the same check tells apart.
+#[test]
+fn a_floor_round_ends_both_trims_on_the_shared_tangent_grid_vertex() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    for (r, reverse, shared) in [
+        (crossing - 1e-6, true, true),
+        (0.09902, true, true),
+        (crossing + 1e-6, true, true),
+        (0.245, false, false),
+    ] {
+        let cut = round_slot_floor(r, reverse);
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+        // the record vertices of the edge ends sampled within 1e-5 of `p`: each edge's
+        // samples at 0 and 1 against its recorded `[start, end]`
+        let ending_at = |p: Vec3| {
+            let mut on: Vec<usize> = ends
+                .iter()
+                .zip(&record.edges)
+                .flat_map(|(samples, e)| samples.iter().zip(e.vertices))
+                .filter(|&(&q, _)| Vec3::from(q).distance(p) < 1e-5)
+                .map(|(_, v)| v as usize)
+                .collect();
+            on.sort_unstable();
+            on.dedup();
+            on
+        };
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        let (x1, y, x2, z) = if r > crossing {
+            let scale = 4. / (4. + r);
+            let (y, z) = (scale * dy, scale * dz);
+            ((16. - y * y).sqrt(), y, (16. - z * z).sqrt(), z)
+        } else {
+            (4., dy, 4., dz)
+        };
+        for sign in [-1., 1.] {
+            let one = ending_at(Vec3::new(sign * x1, 25. + y, 9.));
+            let two = ending_at(Vec3::new(sign * x2, 25., 9. + z));
+            if shared {
+                let at = Vec3::new(4. * sign, 25., 9.);
+                let common = record
+                    .vertices
+                    .iter()
+                    .position(|v| Vec3::from(v.point).distance(at) < 1e-6)
+                    .expect("common grid vertex");
+                assert_eq!(
+                    (one, two),
+                    (vec![common], vec![common]),
+                    "r={r}, side {sign}"
+                );
+            } else {
+                assert!(one.len() == 1 && two.len() == 1, "r={r}: {one:?} {two:?}");
+                assert_ne!(one, two, "r={r}, side {sign}");
             }
         }
         let (read, _) = Body::from_record(&record, true).unwrap();

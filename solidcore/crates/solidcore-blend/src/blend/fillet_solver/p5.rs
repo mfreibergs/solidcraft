@@ -368,7 +368,9 @@ impl FilletSolver {
                     context.classify(k, target, pseudo, face, cc)
                 })?;
                 if let Some(grid) = solver.solver().grid_end {
-                    resolve_grid_crossing(fillets, rail, grid)?;
+                    resolve_grid_crossing(fillets, rail, grid, |join| {
+                        grid_boundary(&*target, face, grid, join)
+                    })?;
                 }
                 join_intervals_on_face(fillets, rail)?;
                 if let Some(grid) = solver.solver().grid_end {
@@ -640,13 +642,17 @@ fn resolve_grid_crossing(
     fillets: &mut FilletBrep,
     rail: EdgeId,
     grid: crate::topology::VertexId,
+    boundary: impl Fn(&crate::blend::fillet_geom::p1::FilletVertex) -> Result<Option<EdgeId>>,
 ) -> Result<()> {
     // At a shallow crossing the classifier reports a vertex touch,
     // a stretch in the edge's zone, then the actual crossing. The
     // pending Join starts on the continuation. Keep the crossing,
     // not the earlier closest approach to the vertex. Only the three
     // intervals at the Join's end are read: the rail can leave its
-    // face again toward its other end.
+    // face again toward its other end. Only the Join's `boundary`
+    // ([`grid_boundary`]) can carry that crossing: the walk reads
+    // tangency and convexity off the edge it names. A crossing of
+    // another edge at the grid is left as classified.
     for (index, v) in [
         edge::start_vertex(fillets.brep(), rail)?,
         edge::end_vertex(fillets.brep(), rail)?,
@@ -655,9 +661,13 @@ fn resolve_grid_crossing(
     .enumerate()
     {
         let Some(v) = v else { continue };
-        if !fillets.fillet_vertex(v)?.awaits_grid_rollover {
+        let join = fillets.fillet_vertex(v)?;
+        if !join.awaits_grid_rollover {
             continue;
         }
+        let Some(shared) = boundary(join)? else {
+            continue;
+        };
         let cc = fillets
             .fillet_edge_mut(rail)?
             .curve_class
@@ -688,6 +698,11 @@ fn resolve_grid_crossing(
                 == Some(EntityRef::Vertex(grid))
             && mid.mid.point_class() == PointClassType::Edge
             && cross.point_class() == PointClassType::Edge
+            && cross
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == Some(EntityRef::Edge(shared))
             && cc.at(inner)?.mid.point_class() == PointClassType::Face
         {
             cc.connect_intervals(middle, side, false)?;
