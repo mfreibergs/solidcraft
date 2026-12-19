@@ -231,7 +231,7 @@ pub enum BlendFailure {
     /// positive (an angle so small the second underflows to 0), offsets that overflow,
     /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
-    /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
+    /// distances, or distances whose feet cross; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
@@ -1207,6 +1207,19 @@ pub enum BlendFailure {
         /// The section's parameter along the trace.
         s: f64,
     },
+    /// The fitted normal still misses the circle's tangent plane along a rail
+    /// after refining the sections of a constant round (angles in radians).
+    /// Class [`ErrorKind::NotWithinTolerance`], status `SM_ERR`.
+    SkinNormalPastStationCap {
+        /// The angular tolerance.
+        asked: f64,
+        /// Largest sampled normal turn.
+        reached: f64,
+        /// Sections at the limit.
+        stations: usize,
+        /// Refinement rounds completed.
+        rounds: usize,
+    },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
     /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
@@ -1592,6 +1605,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => SM_ERR,
             Self::SizeBelowResolution { .. } => SM_ERR_INVALID_INPUT,
             Self::SkinMeasureNotFinite { .. } => SM_ERR,
+            Self::SkinNormalPastStationCap { .. } => SM_ERR,
             Self::SkinPastStationCap { .. } => SM_ERR,
             Self::Solver(s) => s.comparison_status(),
             Self::SolverFaceIndexInvalid { .. } => SM_ERR_INVALID_INPUT,
@@ -1773,6 +1787,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => ErrorKind::SideEdgeDegenerate,
             Self::SizeBelowResolution { .. } => ErrorKind::InvalidInput,
             Self::SkinMeasureNotFinite { .. } => ErrorKind::StageFailed,
+            Self::SkinNormalPastStationCap { .. } => ErrorKind::NotWithinTolerance,
             Self::SkinPastStationCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Solver(s) => s.class(),
             Self::SolverFaceIndexInvalid { .. } => ErrorKind::InvalidInput,
@@ -1965,6 +1980,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => true,
             Self::SizeBelowResolution { .. } => true,
             Self::SkinMeasureNotFinite { .. } => true,
+            Self::SkinNormalPastStationCap { .. } => true,
             Self::SkinPastStationCap { .. } => true,
             Self::Solver(_) => true,
             Self::SolverFaceIndexInvalid { .. } => true,
@@ -2059,7 +2075,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2662,6 +2678,16 @@ impl core::fmt::Display for BlendFailure {
             Self::SkinMeasureNotFinite { s } => write!(
                 f,
                 "{}: the skin check computed a value that is not finite at s = {s}",
+                self.class()
+            ),
+            Self::SkinNormalPastStationCap {
+                asked,
+                reached,
+                stations,
+                rounds,
+            } => write!(
+                f,
+                "{}: the round's rail normal turns {reached} rad, limit {asked} rad, with {stations} stations after {rounds} rounds",
                 self.class()
             ),
             Self::SkinPastStationCap {
