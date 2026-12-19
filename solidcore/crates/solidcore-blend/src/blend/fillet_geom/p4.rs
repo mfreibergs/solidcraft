@@ -296,7 +296,13 @@ fn grid_merge_tolerance(
     else {
         return Ok(None);
     };
-    let zone = vertex::tolerance(target, grid)?;
+    // An earlier merge can delete the grid vertex: `MergeCurveClasses` squeezes a
+    // target vertex it mated before into the one a later contact names. A contact
+    // query holds only the live vertex it names (`vertex_contact_zone` matches it by
+    // identity), so a deleted grid leaves no contact to refine.
+    let Some(zone) = target.vertices().get(grid).map(|v| v.tolerance) else {
+        return Ok(None);
+    };
     if zone > target.tolerance() || !vertex::faces(target, grid)?.contains(&face) {
         return Ok(None);
     }
@@ -3854,6 +3860,58 @@ mod tests {
         assert_eq!(zone(&solver, apart, &passing), managed);
         solver.trace_across_grid = true;
         assert_eq!(zone(&solver, face, &passing), managed);
+    }
+
+    /// A merge can delete the grid vertex: the squeeze of `MergeCurveClasses` combines a
+    /// target vertex it mated before into a coincident one (`combine_coincident_vertices`).
+    /// A rail refined while the grid was live then has no grid contact to refine, where the
+    /// lookup of the deleted vertex failed with `NotFound`.
+    #[test]
+    fn a_grid_vertex_a_merge_deleted_refines_no_later_rail() {
+        let mut k = kernel();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let face = target.face_list()[0];
+        let grid = target
+            .vertices()
+            .ids()
+            .find(|&v| vertex::faces(&target, v).unwrap().contains(&face))
+            .unwrap();
+        let at = vertex::point(&target, grid).unwrap();
+        let managed = 1e-3;
+        let reach = vertex::tolerance(&target, grid).unwrap() + managed;
+        let end = |x: f64| Point3::new(at.x + x, at.y + 0.5 * reach, at.z);
+        let passing = Curve::from(
+            BSplineCurve::create_line_segment(3, end(-2.0 * reach), end(2.0 * reach)).unwrap(),
+        );
+        let mut solver = FilletSolver::new(1e-6, 1e-3, 1e-3);
+        solver.grid_end = Some(grid);
+        // control: the live grid refines the rail's contact with it
+        assert_eq!(
+            grid_merge_tolerance(&k, &target, &solver, face, &passing, managed).unwrap(),
+            Some((grid, FilletSolver::grid_contact_tol(managed)))
+        );
+        // the squeeze: a coincident vertex takes the grid's uses, the grid is deleted
+        let survivor = target.add_vertex(at).unwrap();
+        target.set_editing_enabled(true);
+        let mut deleted_edge = None;
+        crate::topology::brep::p5::combine_coincident_vertices(
+            &mut k,
+            &mut target,
+            survivor,
+            grid,
+            &mut deleted_edge,
+        )
+        .unwrap();
+        assert!(target.vertices().get(grid).is_none());
+        assert_eq!(deleted_edge, None);
+        assert!(vertex::faces(&target, survivor).unwrap().contains(&face));
+        // failure: the same rail, on the same face, after the grid is deleted
+        assert_eq!(
+            grid_merge_tolerance(&k, &target, &solver, face, &passing, managed).unwrap(),
+            None
+        );
     }
 
     /// The grid query is what the merge is given (`merge_curve`'s `grid`), and the merge

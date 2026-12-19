@@ -273,7 +273,311 @@ pub(super) fn classify(
         true,
     );
     cc.set_vertex_zone(earlier)?;
-    modified
+    let modified = modified?;
+    if role == InsertionBody::Target && cc.doing_fillets() {
+        resolve_rail_span(geometry, k, face, cc)?;
+    }
+    Ok(modified)
+}
+
+/// A short rail between two seams can pass through the combined
+/// search band of a vertex without touching its ball. In that case
+/// the face query can split the rail at the closest point and label
+/// one or both intervals coincident with the exit seam. The Join and the rollover
+/// already solved a contact on each seam. Use them only when the two
+/// live edges on this face still agree with those solutions and the
+/// vertex cannot stay
+/// beside the rail: the whole rail is proved clear of its zone, or the
+/// rail cuts the face's corner at the vertex off on the side the blend
+/// takes ([`cuts_off_corner`]). An entry side the face query left
+/// Unknown must also be on the trimmed face ([`entry_on_face`]).
+fn resolve_rail_span(
+    geometry: &mut InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    face: FaceId,
+    cc: &mut CurveClassification<FilletObject>,
+) -> Result<()> {
+    use crate::blend::fillet_geom::p1::FilletEdgeType;
+    use crate::geom::tol::ScaledZero;
+    use crate::intersect::point_class::PointClassType as Pc;
+    use crate::topology::{edge, edgeuse::p1 as eu, vertex};
+
+    let (Some(FilletObject::Curve(FilletBody::Pseudo, rail)), [a, b]) =
+        (cc.curve(), cc.intervals())
+    else {
+        return Ok(());
+    };
+    let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(grid))) = a.end.object()
+    else {
+        return Ok(());
+    };
+    if a.end.object() != b.start.object()
+        || a.end.point_class() != Pc::Vertex
+        || b.start.point_class() != Pc::Vertex
+    {
+        return Ok(());
+    }
+    let pseudo = &geometry.pseudo;
+    let target = &geometry.target;
+    let fe = pseudo.fillet_edge(rail)?;
+    if fe.fillet_edge_type() != FilletEdgeType::Rail || fe.original_face() != Some(face) {
+        return Ok(());
+    }
+    let (Some(start), Some(end)) = edge::start_end_vertices(pseudo.brep(), rail)? else {
+        return Ok(());
+    };
+    // A shallow rail can be classified on the exit seam on *both*
+    // sides of the vertex. Orient by the solved Join (edge use) and
+    // rollover split (edge), independent of the tentative intervals.
+    let first = pseudo.fillet_vertex(start)?;
+    let last = pseudo.fillet_vertex(end)?;
+    let (contact, side, exit, reverse) =
+        match (first.point_class_object(), last.point_class_object()) {
+            (Some(EntityRef::Edgeuse(side)), Some(EntityRef::Edge(exit))) => {
+                (first, side, exit, false)
+            }
+            (Some(EntityRef::Edge(exit)), Some(EntityRef::Edgeuse(side))) => {
+                (last, side, exit, true)
+            }
+            _ => return Ok(()),
+        };
+    let (near, across, along, far) = if reverse {
+        (b.end, b.mid, a.mid, a.start)
+    } else {
+        (a.start, a.mid, b.mid, b.end)
+    };
+    let on_exit = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(exit));
+    // Just outside the vertex zone the surviving interval may
+    // already be on the face. The exit itself must still be a
+    // solved point on the live exit seam.
+    let on_face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+    let follows_exit = match along.point_class() {
+        Pc::Edge => along.object() == Some(on_exit),
+        Pc::Face => along.object() == Some(on_face),
+        _ => false,
+    };
+    if !follows_exit
+        || far.point_class() != Pc::Edge
+        || far.object() != Some(on_exit)
+        || !far.are_parameters_set()
+    {
+        return Ok(());
+    }
+    let Some(entry) = eu::edge(target, side)? else {
+        return Ok(());
+    };
+    let on_entry = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(entry));
+    if entry == exit || !contact.point_classification().are_parameters_set() {
+        return Ok(());
+    }
+    let agrees = match across.point_class() {
+        Pc::Unknown | Pc::Face => near.object().is_none_or(|o| o == on_entry),
+        Pc::Edge => across.object() == Some(on_exit) && near.object() == Some(on_exit),
+        _ => false,
+    };
+    if !agrees {
+        return Ok(());
+    }
+    let sides = vertex::edges(target, grid, Some(face))?;
+    if sides.len() != 2 || !sides.contains(&entry) || !sides.contains(&exit) {
+        return Ok(());
+    }
+    let Some(curve) = edge::curve(pseudo.brep(), rail)? else {
+        return Ok(());
+    };
+    // An Unknown entry side is one the face query left off the face: the
+    // vertex's sector voted outside and no point put it back. The rail may
+    // run outside the trims there, so sample it for the check below.
+    let entry_sample = if across.point_class() == Pc::Unknown {
+        let entry_side = if reverse { b.interval } else { a.interval };
+        Some(curve.evaluate_point(k, entry_side.mid())?)
+    } else {
+        None
+    };
+    let zone = vertex::tolerance(target, grid)?;
+    let corner = vertex::point(target, grid)?;
+    let mut span = *a;
+    span.set_interval(&cc.interval());
+    span.end = b.end;
+    let t = contact.original_t_param();
+    let first = if reverse {
+        &mut span.end
+    } else {
+        &mut span.start
+    };
+    first.set_class_object(Pc::Edge, Some(on_entry));
+    first.set_t_param(t, false);
+    let ends = if reverse {
+        [exit, entry]
+    } else {
+        [entry, exit]
+    };
+    for ((edge_id, pc), param) in ends
+        .into_iter()
+        .zip([&mut span.start, &mut span.end])
+        .zip([span.interval.min(), span.interval.max()])
+    {
+        let domain = edge::interval(target, edge_id)?;
+        if !(domain.min() < pc.t_param() && pc.t_param() < domain.max()) {
+            return Ok(());
+        }
+        let Some(seam) = edge::evaluation_curve(target, edge_id)? else {
+            return Ok(());
+        };
+        let on_seam = seam.evaluate_point(k, pc.t_param())?;
+        let gap = curve.evaluate_point(k, param)?.distance(on_seam);
+        if !gap.is_finite() || gap > on_seam.scaled_zero() {
+            return Ok(());
+        }
+        pc.set_gap_3d(gap);
+        pc.set_sss_point(on_seam);
+    }
+    if !super::super::super::tangent_rollover::clears_vertex(k, curve, corner, zone)? {
+        // At a corner removed by this round it is the two *surviving*
+        // contacts that have to be distinct. Require disjoint part
+        // zones and a positive side witness at each end. A true hit
+        // on the grid point cannot provide the separation proof.
+        if span.start.sss_point().distance(span.end.sss_point()) <= 2. * target.tolerance()
+            || !cuts_off_corner(
+                geometry,
+                k,
+                curve,
+                grid,
+                &span,
+                [(ends[0], start), (ends[1], end)],
+            )?
+        {
+            return Ok(());
+        }
+        for pc in [&mut span.start, &mut span.end] {
+            if pc.sss_point().distance(corner) <= zone {
+                pc.set_cut_corner(FilletObject::Topology(
+                    FilletBody::Target,
+                    EntityRef::Vertex(grid),
+                ));
+            }
+        }
+    }
+    if let Some(sample) = entry_sample {
+        let zone = across.src_zone_tol_3d();
+        if !entry_on_face(geometry, k, face, sample, zone, [entry, exit], grid)? {
+            return Ok(());
+        }
+    }
+    span.mid.set_class_object(Pc::Face, Some(on_face));
+    cc.remove_at(1)?;
+    *cc.at_mut(0)? = span;
+    Ok(())
+}
+
+/// Whether `point`, inside the entry side of a rail the face query left
+/// Unknown, lies on the trimmed `face` or on the corner's own boundary
+/// (its seams `seams`, the grid vertex `grid`). This is the face's own
+/// point query at the face query's zone `zone`. An interval without a
+/// boundary crossing is all in or all out, so one interior point decides
+/// it, as in the face query. A point off the trims, or on any other edge
+/// or vertex, leaves the entry side unproved, and the face query's
+/// classification stands.
+fn entry_on_face(
+    geometry: &mut InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    face: FaceId,
+    point: Point3,
+    zone: f64,
+    seams: [EdgeId; 2],
+    grid: VertexId,
+) -> Result<bool> {
+    use crate::boolean::topology_intersector::p1::IntersectorBrep;
+    use crate::intersect::point_class::{PointClassType as Pc, PointClassification};
+
+    let on_face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+    let mut sample = PointClassification::new(zone);
+    geometry.face_point_3d_classify(k, on_face, point, zone, false, &mut sample, None)?;
+    let entity = sample.object().and_then(InsertionGeometry::topology);
+    Ok(match (sample.point_class(), entity) {
+        (Pc::Face, Some((InsertionBody::Target, EntityRef::Face(f)))) => f == face,
+        (Pc::Edge, Some((InsertionBody::Target, EntityRef::Edge(e)))) => seams.contains(&e),
+        (Pc::Vertex, Some((InsertionBody::Target, EntityRef::Vertex(v)))) => v == grid,
+        _ => false,
+    })
+}
+
+/// Check which side of the rail the round takes. At both contacts
+/// the seam runs toward the grid corner on one side of the rail.
+/// The section toward each solved mate on the other rail must run
+/// to the same side. Check the entire rail misses the point itself.
+fn cuts_off_corner(
+    geometry: &InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    curve: &Curve,
+    grid: VertexId,
+    span: &crate::intersect::curve_class::p1::CurveInterval<FilletObject>,
+    ends: [(EdgeId, VertexId); 2],
+) -> Result<bool> {
+    use super::super::super::tangent_rollover::derivatives_ahead;
+    use crate::geom::tol::ScaledZero;
+    use crate::nurbs::math::gamma;
+    use crate::topology::{edge, vertex};
+
+    let pseudo = &geometry.pseudo;
+    let target = &geometry.target;
+    let corner = vertex::point(target, grid)?;
+    // The piece cut off holds the vertex only if the rail misses it.
+    if !super::super::super::tangent_rollover::clears_vertex(k, curve, corner, 0.0)? {
+        return Ok(false);
+    }
+    // At a knot, take the rail derivative inside the span and the seam
+    // derivative toward the corner.
+    let rail_ends = [
+        (span.start.t_param(), span.interval.min(), 1.0),
+        (span.end.t_param(), span.interval.max(), -1.0),
+    ];
+    for ((seam_edge, rail_vertex), (seam_param, param, into)) in ends.into_iter().zip(rail_ends) {
+        let Some(seam) = edge::evaluation_curve(target, seam_edge)? else {
+            return Ok(false);
+        };
+        let toward = match edge::start_end_vertices(target, seam_edge)? {
+            (Some(from), Some(to)) if from == grid && to != grid => -1.0,
+            (Some(from), Some(to)) if to == grid && from != grid => 1.0,
+            _ => return Ok(false),
+        };
+        let at_seam = derivatives_ahead(k, &seam, seam_param, 1, toward)?;
+        let at_rail = derivatives_ahead(k, curve, param, 1, into)?;
+        let (Some(&contact), Some(&along_seam), Some(&along_rail)) =
+            (at_seam.first(), at_seam.get(1), at_rail.get(1))
+        else {
+            return Ok(false);
+        };
+        let to_corner = along_seam * toward;
+        let into_rail = along_rail * into;
+        let record = pseudo.fillet_vertex(rail_vertex)?;
+        let mut sided = false;
+        for mate in [record.mate(0), record.mate(1)].into_iter().flatten() {
+            if !pseudo.fillet_vertex(mate)?.is_processed() {
+                return Ok(false);
+            }
+            let to_mate = vertex::point(pseudo.brep(), mate)? - contact;
+            // A mate at the contact itself (another round's rail at the
+            // same Join) says nothing about the side.
+            if to_mate.length() <= contact.scaled_zero() {
+                continue;
+            }
+            // The components of the two directions across the rail on
+            // the face: positive when both point to one side. Rounded
+            // as in `departs_line`.
+            let product = into_rail.cross(to_corner).dot(into_rail.cross(to_mate));
+            let error =
+                gamma(64) * into_rail.length_squared() * to_corner.length() * to_mate.length();
+            if !product.is_finite() || !error.is_finite() || product <= error {
+                return Ok(false);
+            }
+            sided = true;
+        }
+        if !sided {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The merge's fix-up of a classification [`classify`] made
@@ -345,9 +649,164 @@ pub(super) fn classify_readonly(
 mod tests {
     use super::super::ContactQuery;
     use super::*;
-    use crate::blend::fillet_geom::p1::FilletBrep;
+    use crate::blend::fillet_executive::session::FilletSession;
+    use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
+    use crate::blend::fillet_geom::p4::set_edge_curve;
     use crate::blend::fillet_solver::p1::FilletSolver;
+    use crate::geom::extent1d::Extent1d;
+    use crate::intersect::point_class::PointClassType as Pc;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::math::CPoint;
+    use crate::topology::{edge, face::p4 as fp4, vertex};
     use crate::Kernel;
+
+    type Classification = CurveClassification<FilletObject>;
+
+    /// A box with one edge rounded. Its first rail becomes a quadratic from
+    /// one seam (the entry) of a corner of its face to the other (the exit),
+    /// with its control point at `control` in the corner's frame (the two
+    /// ends from the corner). The rollover is solved on the exit and the
+    /// Join on the entry, or on the corner's third edge, which is not on the
+    /// face, when `join_on_face` is false. The face query's two intervals are
+    /// those in the review: the entry side Unknown up to the grid vertex, the
+    /// exit side on the face. Returns the classification before and after
+    /// [`resolve_rail_span`], and the face, entry and exit handles.
+    fn corner_rail(
+        control: [f64; 2],
+        join_on_face: bool,
+    ) -> (Classification, Classification, [FilletObject; 3]) {
+        let mut k = Kernel::default();
+        let mut target = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            20.0,
+            30.0,
+        )
+        .unwrap();
+        crate::topology::brep::p3::notify_serial(&mut k.context, &mut target).unwrap();
+        let rounded = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[rounded], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, _, geometry| {
+                let k: &Kernel = k;
+                let at = |entity| FilletObject::Topology(FilletBody::Target, entity);
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                let target = &*geometry.target;
+                let grid = fp4::vertices(target, face, None, false, None)?[0];
+                let sides = vertex::edges(target, grid, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                let (entry, exit) = (sides[0], sides[1]);
+                let third = vertex::edges(target, grid, None)?
+                    .into_iter()
+                    .find(|e| !sides.contains(e))
+                    .unwrap();
+                let join = if join_on_face { entry } else { third };
+                let side = target.edge(join)?.edgeuses[0];
+                // each seam's point a tenth of its length from the corner
+                let seam_point = |e: EdgeId| -> Result<(f64, Point3)> {
+                    let domain = edge::interval(target, e)?;
+                    let (from, _) = edge::start_end_vertices(target, e)?;
+                    let t = domain.evaluate(if from == Some(grid) { 0.1 } else { 0.9 });
+                    let seam = edge::evaluation_curve(target, e)?.unwrap();
+                    Ok((t, seam.evaluate_point(k, t)?))
+                };
+                let (t_entry, from) = seam_point(entry)?;
+                let (t_exit, to) = seam_point(exit)?;
+                let corner = vertex::point(target, grid)?;
+                let via = corner + (from - corner) * control[0] + (to - corner) * control[1];
+                let points = [from, via, to].map(|p| CPoint::new(p.x, p.y, p.z, 1.0));
+                let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+                let curve = Curve::from(BSplineCurve::from_data(3, 2, 5, 2, &points, &knots)?);
+                let span = curve.natural_interval();
+                let pseudo = &mut *geometry.pseudo;
+                set_edge_curve(pseudo.brep_mut(), rail, Some(curve))?;
+                edge::set_interval(pseudo.brep_mut(), rail, &span)?;
+                let (start, end) = edge::start_end_vertices(pseudo.brep(), rail)?;
+                let joined = pseudo.fillet_vertex_mut(start.unwrap())?;
+                joined.set_point_class(Pc::Edgeuse, Some(EntityRef::Edgeuse(side)));
+                joined.set_original_t_param(t_entry);
+                pseudo
+                    .fillet_vertex_mut(end.unwrap())?
+                    .set_point_class(Pc::Edge, Some(EntityRef::Edge(exit)));
+                let handle = FilletObject::Curve(FilletBody::Pseudo, rail);
+                let mut cc = CurveClassification::with_curve_interval(k, handle, span, own);
+                let mut entry_side = *cc.at(0)?;
+                let mut exit_side = entry_side;
+                entry_side.set_interval(&Extent1d::from_min_max(span.min(), span.mid()));
+                exit_side.set_interval(&Extent1d::from_min_max(span.mid(), span.max()));
+                entry_side
+                    .end
+                    .set_class_object(Pc::Vertex, Some(at(EntityRef::Vertex(grid))));
+                exit_side.start = entry_side.end;
+                exit_side
+                    .mid
+                    .set_class_object(Pc::Face, Some(at(EntityRef::Face(face))));
+                exit_side
+                    .end
+                    .set_class_object(Pc::Edge, Some(at(EntityRef::Edge(exit))));
+                exit_side.end.set_t_param(t_exit, false);
+                *cc.at_mut(0)? = entry_side;
+                cc.insert_at(k, 1, exit_side)?;
+                let before = cc.clone();
+                resolve_rail_span(geometry, k, face, &mut cc)?;
+                let handles = [
+                    at(EntityRef::Face(face)),
+                    at(EntityRef::Edge(entry)),
+                    at(EntityRef::Edge(exit)),
+                ];
+                Ok((before, cc, handles))
+            })
+            .unwrap()
+    }
+
+    /// Control: a straight rail across the corner, its entry side Unknown
+    /// but on the face. The rail becomes one interval on the face, over
+    /// the whole rail, from the entry seam to the exit seam.
+    #[test]
+    fn an_unknown_entry_side_on_the_face_joins_the_rail_span() {
+        let (before, after, [face, entry, exit]) = corner_rail([0.5, 0.5], true);
+        assert_eq!(before.size(), 2);
+        assert_eq!(after.size(), 1, "{after:?}");
+        let span = after.at(0).unwrap();
+        assert_eq!(span.interval, before.interval());
+        assert_eq!(span.mid.point_class(), Pc::Face);
+        assert_eq!(span.mid.object(), Some(face));
+        assert_eq!(span.start.object(), Some(entry));
+        assert_eq!(span.end.object(), Some(exit));
+    }
+
+    /// Failure (review): the rail leaves the entry seam outside the trims
+    /// and reaches the exit seam round the corner, clear of its ball. Its
+    /// Unknown entry side must not be relabelled on the face: both pieces
+    /// stay as the face query left them, for the merge to see.
+    #[test]
+    fn an_unknown_entry_side_outside_the_face_keeps_both_pieces() {
+        let (before, after, _) = corner_rail([-1.0, -1.0], true);
+        assert_eq!(after, before);
+        assert_eq!(after.size(), 2);
+        assert_eq!(after.at(0).unwrap().mid.point_class(), Pc::Unknown);
+    }
+
+    /// Control: a Join on the corner's edge of another face is not the
+    /// entry seam of this face, whatever the rail's geometry.
+    #[test]
+    fn a_join_on_another_faces_edge_keeps_both_pieces() {
+        let (before, after, _) = corner_rail([0.5, 0.5], false);
+        assert_eq!(after, before);
+        assert_eq!(after.size(), 2);
+    }
 
     fn box_at(k: &mut Kernel, x: f64) -> Brep {
         let mut b = crate::primitive::api_primitives::create_box(
@@ -377,7 +836,7 @@ mod tests {
         let vertex =
             crate::topology::face::p4::vertices(&target, face, None, false, None).unwrap()[0];
         let edge = pseudo.brep().edges().ids().next().unwrap();
-        let uses = crate::topology::edge::edgeuses(pseudo.brep(), edge, None, None).unwrap();
+        let uses = edge::edgeuses(pseudo.brep(), edge, None, None).unwrap();
         let curve = FilletObject::Curve(FilletBody::Pseudo, edge);
         let uv = FilletObject::UvCurve(FilletBody::Pseudo, uses[0]);
         let zone = FilletSolver::grid_contact_tol(1e-3);

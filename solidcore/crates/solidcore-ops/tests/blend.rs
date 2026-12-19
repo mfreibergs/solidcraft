@@ -30972,6 +30972,117 @@ fn a_tangent_grid_join_can_move_past_more_than_one_section() {
     check_taper_normals(&cut, 5., 0.5);
 }
 
+/// A rail crossing a face near the vertex common to its two seams.
+/// At the first two radii the Join is inside the combined search band.
+/// At the third only the interior of the rail enters that band.
+#[test]
+fn a_tangent_grid_rail_splits_both_seams_even_when_it_passes_close_to_the_vertex() {
+    all_fixes();
+    for (floor, nose, past) in [(3_f64, 2_f64, 12e-6), (5., 3., 20e-6), (3., 2., 21e-6)] {
+        let d = floor - nose;
+        let r = floor.hypot(d) - floor + past;
+        check_slot_rail_contacts(floor, nose, r);
+    }
+}
+
+/// A short offset between the floor and nose leaves both seams on
+/// one side of the join. The opposite support is a single face.
+#[test]
+fn a_tangent_grid_join_on_a_continuous_floor() {
+    all_fixes();
+    for r in [0.01, 0.1, 0.2] {
+        check_slot_rail_contacts(4., 3.999, r);
+    }
+}
+
+/// The short first trim span leaves the boundary monotonically.
+/// Flattening its first interior tangent introduces a spurious cusp.
+#[test]
+fn a_tangent_grid_join_with_a_short_boundary_span() {
+    all_fixes();
+    let crossing = 5_f64.hypot(0.5) - 5.;
+    for past in [20e-6, 21e-6, 22e-6] {
+        check_slot_rail_contacts(5., 4.5, crossing + past);
+    }
+}
+
+/// A short rail can enter the old grid vertex's zone while the two
+/// contacts that replace it are still separated by more than that zone.
+#[test]
+fn a_tangent_grid_join_crosses_the_vertex_zone_between_distinct_contacts() {
+    all_fixes();
+    for (floor, nose, past) in [
+        (5_f64, 3_f64, 11e-6),
+        (5., 3., 9e-6),
+        (3., 2., 7e-6),
+        (3., 2., 10.5e-6),
+        (5., 3., 10e-6),
+        (1.5, 1., 10.5e-6),
+        (2.5, 1.5, 10e-6),
+    ] {
+        let r = floor.hypot(floor - nose) - floor + past;
+        check_slot_rail_contacts(floor, nose, r);
+    }
+}
+
+fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
+    let d = floor - nose;
+    let cut = round_slot_at(floor, nose, r, |_, _| {});
+    let (record, order) = cut.to_record().unwrap();
+    let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+
+    // Intersect the offset floor with each seam plane, then
+    // project the rolling centre back to the spherical nose.
+    let scale = nose / (nose + r);
+    let y = scale * (((floor + r).powi(2) - d * d).sqrt() - floor);
+    let z = scale * (d - ((floor + r).powi(2) - floor * floor).sqrt());
+    for sign in [-1., 1.] {
+        let at = |dy: f64, dz: f64| {
+            Vec3::new(
+                sign * (nose * nose - dy * dy - dz * dz).sqrt(),
+                25. + dy,
+                5. + nose + dz,
+            )
+        };
+        let start = at(y, 0.);
+        let end = at(0., z);
+        for p in [start, end] {
+            // Two rail pieces, the remaining seam and the arc
+            // between the two fillet patches meet at each contact.
+            assert_eq!(
+                record
+                    .vertices
+                    .iter()
+                    .filter(|v| Vec3::from(v.point).distance(p) < 1e-8)
+                    .count(),
+                1,
+                "{r}: {p:?}"
+            );
+            assert_eq!(
+                ends.iter()
+                    .flatten()
+                    .filter(|&&q| Vec3::from(q).distance(p) < 1e-8)
+                    .count(),
+                4,
+                "{r}: {p:?}"
+            );
+        }
+        let joins = |u: [f64; 3], v: [f64; 3]| {
+            Vec3::from(u).distance(start) < 1e-8 && Vec3::from(v).distance(end) < 1e-8
+        };
+        assert!(ends
+            .iter()
+            .any(|pair| { matches!(pair.as_slice(), [u, v] if joins(*u, *v) || joins(*v, *u)) }));
+    }
+    let (read, _) = Body::from_record(&record, true).unwrap();
+    assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    assert_same_slot_trims(
+        r,
+        cut,
+        round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
+    );
+}
+
 /// At equal support radii each side of the slot has one five-edge
 /// vertex. The ball passes from cylinder to sphere to upright cylinder.
 /// Both contacts at both seams must survive, even when picks are reversed.
@@ -31159,6 +31270,79 @@ fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
         }
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// At a shared grid vertex the tool-side rail on the bottom cylinder
+/// (about x = 0, z = 9) and the one on the upright nose cylinder (about
+/// x = 0, y = 25), both of radius 4, are two edges ending at that vertex
+/// itself. One trim reaching both predicted contacts, or a trim ending on
+/// a duplicate vertex nearby, fails.
+#[test]
+fn a_floor_round_shares_a_tangent_grid_vertex_between_two_trims() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    // An edge's midpoint tells a fitted rail from the seams at the grid,
+    // which lie on a cylinder at x = 4, y = 25 or z = 9.
+    let (on_surface, off_seam) = (1e-4, 1e-3);
+    let on_bottom = |p: Vec3| {
+        (p.x.hypot(p.z - 9.) - 4.).abs() < on_surface
+            && p.x.abs() < 4. - off_seam
+            && p.y < 25. - off_seam
+    };
+    let on_nose = |p: Vec3| {
+        (p.x.hypot(p.y - 25.) - 4.).abs() < on_surface
+            && p.y > 25. + off_seam
+            && p.z > 9. + off_seam
+    };
+    for r in [crossing - 1e-6, 0.09902, crossing + 1e-6] {
+        let cut = round_slot_floor(r, true);
+        let (record, order) = cut.to_record().unwrap();
+        let samples = cut.edge_samples(&order, &[0., 0.5, 1.]).unwrap();
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        for sign in [-1., 1.] {
+            let at = Vec3::new(4. * sign, 25., 9.);
+            let common = record
+                .vertices
+                .iter()
+                .position(|v| Vec3::from(v.point).distance(at) < 1e-6)
+                .expect("common grid vertex");
+            let vertex = &record.vertices[common];
+            // Each end of an edge on `common`, by the record's vertex ID.
+            let trims = |on: &dyn Fn(Vec3) -> bool| -> Vec<(usize, Vec3)> {
+                let mut out = Vec::new();
+                for (i, (edge, points)) in record.edges.iter().zip(&samples).enumerate() {
+                    let [start, mid, end] = points.as_slice() else {
+                        continue;
+                    };
+                    for (v, p) in edge.vertices.iter().zip([start, end]) {
+                        if *v as usize == common && on(Vec3::from(*mid)) {
+                            out.push((i, Vec3::from(*p)));
+                        }
+                    }
+                }
+                out
+            };
+            let first = trims(&on_bottom);
+            let second = trims(&on_nose);
+            assert_eq!(first.len(), 1, "r={r}: bottom trims at {at:?}: {first:?}");
+            assert_eq!(second.len(), 1, "r={r}: nose trims at {at:?}: {second:?}");
+            assert_ne!(first[0].0, second[0].0, "r={r}: one trim at {at:?}");
+            for ((_, end), contact) in [
+                (first[0], at + Vec3::new(0., dy, 0.)),
+                (second[0], at + Vec3::new(0., 0., dz)),
+            ] {
+                assert!(
+                    end.distance(contact) < 1e-5,
+                    "r={r}: trim end {end:?}, contact {contact:?}"
+                );
+                assert!(
+                    end.distance(Vec3::from(vertex.point)) <= vertex.tolerance,
+                    "r={r}: trim end {end:?} outside the vertex at {at:?}"
+                );
+            }
+        }
     }
 }
 

@@ -4583,7 +4583,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(())
     }
 
-    /// Trim every solver's rails after all corner boundary geometry is complete.
+    /// Trim every solver's rails after the initial corner-edge pass
+    /// ([`Self::calculate_corner_edges`]). A grid Join that pass left waiting for its rollover
+    /// has its vertex processed, so its rails are trimmed to it here; its edges come from the
+    /// repair after [`Self::classify_solver_rails`], or the Join is refused there.
     ///
     /// # Errors
     /// Native trim failure metadata or genuine missing dependencies.

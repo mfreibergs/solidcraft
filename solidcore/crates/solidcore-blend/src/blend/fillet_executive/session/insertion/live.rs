@@ -1336,6 +1336,55 @@ mod tests {
         });
     }
 
+    /// A merge can delete the grid vertex a round recorded: the squeeze of
+    /// `MergeCurveClasses` combines it, through the live intersector, into a coincident
+    /// vertex. The round's insertion then merges its rails and builds the same target as
+    /// with its grid live, where it stopped at the deleted vertex with `NotFound`.
+    #[test]
+    fn a_rounds_insertion_runs_on_after_a_merge_deleted_its_grid_vertex() {
+        use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
+        let insert = |delete: bool| {
+            with_first_rail(|live, pseudo, target, (_, face, _)| {
+                let g = FilletGeomId(0);
+                let id = pseudo.geom(g)?.fillet_solver().unwrap();
+                let mut solver = live.solvers[id.0 as usize].as_ref().unwrap().base().clone();
+                // a vertex of the rail's face off the filleted edge, as a grid is
+                let ends = [solver.vertex(target, 0)?, solver.vertex(target, 1)?];
+                let grid = crate::topology::face::p4::vertices(target, face, None, false, None)?
+                    .into_iter()
+                    .find(|&v| !ends.contains(&Some(v)))
+                    .unwrap();
+                solver.grid_end = Some(grid);
+                if delete {
+                    let at = target.vertex(grid)?.point;
+                    let on_target =
+                        |v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v));
+                    live.with_geometry(pseudo, target, |k, _, geometry| {
+                        let survivor = geometry
+                            .with_edit(InsertionBody::Target, |body, _| body.add_vertex(at))?;
+                        geometry.brep_combine_coincident_vertices(
+                            k,
+                            FilletObject::Body(FilletBody::Target),
+                            on_target(survivor),
+                            on_target(grid),
+                        )
+                    })?;
+                    assert!(target.vertices().get(grid).is_none());
+                }
+                let before = counts(target);
+                pseudo.insert_intersection_topology_with_context(g, &solver, target, live)?;
+                Ok((before, counts(target)))
+            })
+        };
+        // control: the grid live
+        let (live_before, live_after) = insert(false);
+        assert_ne!(live_after, live_before);
+        // failure: the grid deleted before the round's first rail
+        let (deleted_before, deleted_after) = insert(true);
+        assert_eq!(deleted_before, live_before);
+        assert_eq!(deleted_after, live_after);
+    }
+
     /// Through the imprint, a rail held to the grid's contact zone leaves the grid vertex
     /// it passes as it was. A chord crosses one edge of a corner of the rail's face, 5° off
     /// square and leaning away from the corner's other edge, passes the corner past the

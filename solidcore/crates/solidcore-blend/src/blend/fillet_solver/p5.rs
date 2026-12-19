@@ -367,14 +367,9 @@ impl FilletSolver {
                 fillets.with_rail_classification(rail, |pseudo, cc| {
                     context.classify(k, target, pseudo, face, cc)
                 })?;
-                if let Some(grid) = solver.solver().grid_end {
-                    resolve_grid_crossing(fillets, rail, grid, |join| {
-                        grid_boundary(&*target, face, grid, join)
-                    })?;
-                }
-                join_intervals_on_face(fillets, rail)?;
-                if let Some(grid) = solver.solver().grid_end {
-                    resolve_vertex_crossing(k, target, fillets, rail, face, grid)?;
+                match solver.solver().grid_end {
+                    Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid)?,
+                    None => join_intervals_on_face(fillets, rail)?,
                 }
                 finish_classification(
                     solver,
@@ -639,20 +634,23 @@ fn resolve_vertex_crossing(
 }
 
 fn resolve_grid_crossing(
+    target: &Brep,
     fillets: &mut FilletBrep,
     rail: EdgeId,
+    face: crate::topology::FaceId,
     grid: crate::topology::VertexId,
-    boundary: impl Fn(&crate::blend::fillet_geom::p1::FilletVertex) -> Result<Option<EdgeId>>,
 ) -> Result<()> {
     // At a shallow crossing the classifier reports a vertex touch,
     // a stretch in the edge's zone, then the actual crossing. The
     // pending Join starts on the continuation. Keep the crossing,
     // not the earlier closest approach to the vertex. Only the three
     // intervals at the Join's end are read: the rail can leave its
-    // face again toward its other end. Only the Join's `boundary`
-    // ([`grid_boundary`]) can carry that crossing: the walk reads
-    // tangency and convexity off the edge it names. A crossing of
-    // another edge at the grid is left as classified.
+    // face again toward its other end. The classifier names any edge
+    // of the face, and the rollover walk reads tangency and convexity
+    // off the edge the crossing names: the stretch and the crossing
+    // must both be on the Join's boundary with its continuation
+    // ([`grid_boundary`]). A crossing of another edge at the grid is
+    // left as classified.
     for (index, v) in [
         edge::start_vertex(fillets.brep(), rail)?,
         edge::end_vertex(fillets.brep(), rail)?,
@@ -661,13 +659,10 @@ fn resolve_grid_crossing(
     .enumerate()
     {
         let Some(v) = v else { continue };
-        let join = fillets.fillet_vertex(v)?;
-        if !join.awaits_grid_rollover {
-            continue;
-        }
-        let Some(shared) = boundary(join)? else {
+        let Some(boundary) = grid_boundary(target, face, grid, fillets.fillet_vertex(v)?)? else {
             continue;
         };
+        let boundary = Some(EntityRef::Edge(boundary));
         let cc = fillets
             .fillet_edge_mut(rail)?
             .curve_class
@@ -697,12 +692,18 @@ fn resolve_grid_crossing(
                 .transpose()?
                 == Some(EntityRef::Vertex(grid))
             && mid.mid.point_class() == PointClassType::Edge
+            && mid
+                .mid
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == boundary
             && cross.point_class() == PointClassType::Edge
             && cross
                 .object()
                 .map(FilletClassObject::target_entity)
                 .transpose()?
-                == Some(EntityRef::Edge(shared))
+                == boundary
             && cc.at(inner)?.mid.point_class() == PointClassType::Face
         {
             cc.connect_intervals(middle, side, false)?;
@@ -710,6 +711,26 @@ fn resolve_grid_crossing(
         }
     }
     Ok(())
+}
+
+/// At a grid end, the classification the rollover acts on: a shallow crossing's touch of
+/// the grid vertex replaced by its crossing of the edge to the Join's continuation
+/// ([`resolve_grid_crossing`]; one of any other edge is left as classified), the rail's
+/// intervals on its face joined ([`join_intervals_on_face`]), and a touch that stands for a
+/// crossing outside the vertex's zone solved for ([`resolve_vertex_crossing`]).
+/// `TestRollOver` and the fit check both classify a grid round's rail through it, so the
+/// fit judges the crossing the rollover recovers, not the touch.
+fn resolve_grid_crossings(
+    k: &Kernel,
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    resolve_grid_crossing(target, fillets, rail, face, grid)?;
+    join_intervals_on_face(fillets, rail)?;
+    resolve_vertex_crossing(k, target, fillets, rail, face, grid)
 }
 
 /// WR-301 (#485): the rail leaves its face only where it runs outside it. Neighbouring

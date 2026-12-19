@@ -38,9 +38,12 @@
 //! fork's `IsKnifeEdge` ([`is_knife_edge`], `e418750`, WR-665) is here too, used by
 //! `SmFilletCorner::Create`. The
 //! nearest-edge search of `sm_InsideMaterial` keeps the first of equally near edges, in
-//! the face's edge order, as the fork's strict `<` does. There is no recursion.
+//! the face's edge order, as the fork's strict `<` does. A grid round's rail is judged by
+//! its classification as `TestRollOver` resolves it at the grid (`resolve_grid_crossings`):
+//! a touch of the grid vertex is the crossing of the seam the rollover acts on. There is
+//! no recursion.
 
-use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
+use super::{resolve_grid_crossings, RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType};
 use crate::blend::fillet_solver::p1::{
@@ -1014,7 +1017,8 @@ impl FilletSolver {
     /// means the blend is larger than the faces: `false`. Touching or running along the
     /// face's boundary is on the face.
     ///
-    /// The classification is made as `TestRollOver`'s is and is not kept: each rail's
+    /// The classification is made as `TestRollOver`'s is, a grid round's touch of the grid
+    /// vertex resolved to the crossing its rollover acts on, and is not kept: each rail's
     /// attached classification is as it was.
     ///
     /// # Errors
@@ -1154,9 +1158,17 @@ impl FilletSolver {
                     },
                 )?;
                 let attached = fillets.fillet_edge_mut(rail)?.curve_class.replace(cc);
-                let classified = fillets.with_rail_classification(rail, |pseudo, cc| {
-                    context.classify(k, target, pseudo, face, cc)
-                });
+                // a grid round's rail is judged by the crossing its rollover acts on, not by
+                // the classifier's touch of the grid vertex
+                let grid = solver.solver().grid_end;
+                let classified = fillets
+                    .with_rail_classification(rail, |pseudo, cc| {
+                        context.classify(k, target, pseudo, face, cc)
+                    })
+                    .and_then(|()| match grid {
+                        Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid),
+                        None => Ok(()),
+                    });
                 let intervals = fillets
                     .fillet_edge(rail)?
                     .curve_class()
