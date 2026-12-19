@@ -184,7 +184,7 @@ pub(super) struct Inputs {
     pub(super) chamfer: bool,
 }
 
-/// The topology tested in `grid_rollover`, independent of how far
+/// The topology tested in `grid_sides`, independent of how far
 /// the ball rolls. Across a triangular support two tangent edges
 /// meet at the four-way vertex opposite the selected edge.
 fn borders_grid(k: &Kernel, target: &mut Brep, input: &Inputs) -> Result<bool> {
@@ -263,7 +263,7 @@ type ChainRank = (VertexId, VertexId, std::cmp::Reverse<usize>, EdgeId);
 /// (no `inputs`, a chamfer, another radius) still ends any chain it
 /// meets, as a branch, and a disjoint pick is a path of its own. A path
 /// is ranked only when every member is a circular round of one radius
-/// and an interior member borders a grid (`grid`).
+/// and a member, an end one included, borders a grid (`grid`).
 ///
 /// # Errors
 /// A walk that revisits an edge, and those of `grid`.
@@ -318,12 +318,11 @@ fn chain_ranks(
                 members.push((solver, input));
             }
             // Identify the grid by the support topology even when a
-            // small round has yet to roll past the triangular face.
-            let [_, interior @ .., _] = members.as_slice() else {
-                continue;
-            };
+            // small round has yet to roll past the triangular face. A
+            // round at an open end of the chain can border one too: its
+            // Join moves only at the end it shares.
             let mut borders = false;
-            for &(_, input) in interior {
+            for &(_, input) in &members {
                 if grid(input)? {
                     borders = true;
                     break;
@@ -1726,6 +1725,22 @@ impl GridZones {
     }
 }
 
+struct GridContact {
+    distance: f64,
+    slope: f64,
+    speed: f64,
+    tangent: Vec3,
+}
+
+impl GridContact {
+    /// Where, to first order, the ball's contact meets this seam's smooth curve through the
+    /// grid: `distance / speed` from it, ahead along `tangent` where the distance falls that
+    /// way, else behind the grid on the edge the seam continues. Only for a positive `speed`.
+    fn on_seam(&self) -> Vec3 {
+        self.tangent * (-self.distance * self.slope.signum() / self.speed)
+    }
+}
+
 /// The derivatives `0..=order` of `curve` at `t`, read on the piece
 /// ahead in the direction of travel `sense`: toward higher parameters
 /// where it is positive, toward lower ones otherwise. They only differ
@@ -1759,7 +1774,7 @@ fn grid_contact(
     rail: usize,
     grid: VertexId,
     continuation: EdgeId,
-) -> Result<Option<(f64, f64, f64)>> {
+) -> Result<Option<GridContact>> {
     let Some(curve) = edge::evaluation_curve(target, continuation)? else {
         return Ok(None);
     };
@@ -1779,6 +1794,42 @@ fn grid_contact(
     let Some(tangent) = crate::geom::certified::unit(*derivative * sense) else {
         return Ok(None);
     };
+    let point = crate::topology::vertex::point(target, grid)?;
+    let Some((d, base_normal, normal)) = offset_gap(k, target, inputs, rail, point)? else {
+        return Ok(None);
+    };
+    // Estimate the travel of the contact on the seam, not the
+    // travel of the ball centre. In the seam direction the speed
+    // of the offset is scaled by 1 - offset * normal curvature.
+    let second = values
+        .get(2)
+        .ok_or_else(|| defect("the continuation returned no second derivative", SM_ERR))?;
+    let curvature = second.dot(base_normal) / derivative.length_squared();
+    let offset = *inputs
+        .offsets
+        .get(rail)
+        .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
+    let speed = (1. - offset * curvature).abs();
+    let slope = tangent.dot(normal);
+    Ok(Some(GridContact {
+        distance: d,
+        slope,
+        speed: speed * slope.abs(),
+        tangent,
+    }))
+}
+
+/// The ball placed on `rail`'s support at `point`: its centre's signed
+/// distance from the other side's offset, with the support's normal there
+/// and the other offset's. Zero where the ball touches both supports, so
+/// along a seam its root is the contact.
+fn offset_gap(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    point: Point3,
+) -> Result<Option<(f64, Vec3, Vec3)>> {
     let project = |side: usize, p: Point3| -> Result<Option<(Point3, Vec3)>> {
         let (Some(&face), Some(&offset)) = (inputs.faces.get(side), inputs.offsets.get(side))
         else {
@@ -1796,28 +1847,86 @@ fn grid_contact(
         let base = surface.evaluate_point(k, foot.result_uv)?;
         Ok(Some((base + normal * offset, normal)))
     };
-    let point = crate::topology::vertex::point(target, grid)?;
     let Some((centre, base_normal)) = project(rail, point)? else {
         return Ok(None);
     };
     let Some((opposite, normal)) = project(1 - rail, centre)? else {
         return Ok(None);
     };
-    // Estimate the travel of the contact on the seam, not the
-    // travel of the ball centre. In the seam direction the speed
-    // of the offset is scaled by 1 - offset * normal curvature.
-    let second = values
-        .get(2)
-        .ok_or_else(|| defect("the continuation returned no second derivative", SM_ERR))?;
-    let curvature = second.dot(base_normal) / derivative.length_squared();
-    let offset = *inputs
-        .offsets
-        .get(rail)
-        .ok_or_else(|| defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER))?;
-    let speed = (1. - offset * curvature).abs();
-    let slope = tangent.dot(normal);
-    let d = (centre - opposite).dot(normal);
-    Ok(Some((d, slope, speed * slope.abs())))
+    Ok(Some(((centre - opposite).dot(normal), base_normal, normal)))
+}
+
+/// Whether the contact on `seam`, an edge at `grid`, lies within `radius`
+/// of the grid: the offset gap, `distance` at the grid, changes sign by
+/// the seam's point that far from it. This brackets the actual contact on
+/// the actual seam, where [`grid_contact`]'s travel holds to first order.
+fn contact_within(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    (grid, distance): (VertexId, f64),
+    seam: EdgeId,
+    radius: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::evaluation_curve(target, seam)? else {
+        return Ok(false);
+    };
+    let ivl = edge::interval(target, seam)?;
+    let (from, to) = match edge::start_end_vertices(target, seam)? {
+        (Some(a), _) if a == grid => (ivl.min(), ivl.max()),
+        (_, Some(b)) if b == grid => (ivl.max(), ivl.min()),
+        _ => return Ok(false),
+    };
+    let corner = crate::topology::vertex::point(target, grid)?;
+    // Step by the parameter speed at the grid, then scale the step by the
+    // chord it gave: the point `radius` from the corner, or the seam's far
+    // end where it is shorter.
+    let along = if from < to { 1. } else { -1. };
+    let bounded = |t: f64| t.max(ivl.min()).min(ivl.max());
+    let values = curve.evaluate(k, from, 1, from > to, false)?;
+    let Some(rate) = values
+        .get(1)
+        .map(|d| d.length())
+        .filter(|r| r.is_finite() && *r > 0.)
+    else {
+        return Ok(false);
+    };
+    let mut t = bounded(from + along * radius / rate);
+    let chord = curve.evaluate_point(k, t)?.distance(corner);
+    if chord.is_finite() && chord > 0. {
+        t = bounded(from + (t - from) * radius / chord);
+    }
+    let Some((gap, ..)) = offset_gap(k, target, inputs, rail, curve.evaluate_point(k, t)?)? else {
+        return Ok(false);
+    };
+    if !gap.is_finite() {
+        return Err(defect("non-finite offset at a tangent grid", SM_ERR));
+    }
+    Ok(gap * distance <= 0.)
+}
+
+/// The grid vertex's `zone` where a Join leaves it standing beside the rail (`behind` the
+/// grid), its gap at the grid, `distance`, is within the `part` tolerance, and `seams` proves
+/// each contact on its own seam within that zone and twice `part` ([`contact_within`], given
+/// that radius); else `None`. A gap within `EFF_ZERO` has no sign for `seams` to read: that
+/// Join is shared without the proof, and like one cutting the vertex off carries no zone.
+///
+/// # Errors
+/// Those of `seams`.
+fn retained_zone(
+    distance: f64,
+    part: f64,
+    behind: bool,
+    zone: f64,
+    seams: impl FnOnce(f64) -> Result<bool>,
+) -> Result<Option<f64>> {
+    let signed = distance.abs() > EFF_ZERO && distance.abs() <= part;
+    if behind && signed {
+        Ok(seams((2. * part).min(zone))?.then_some(zone))
+    } else {
+        Ok(None)
+    }
 }
 
 /// A side of a short round at a four-edge tangent grid ([`grid_sides`]): rolled over
@@ -1842,12 +1951,17 @@ struct GridSide {
 /// to the adjacent round, not to this one.
 ///
 /// The sides of the round at such a grid, from the geometry alone: the
-/// original rail wholly off, both ends joined, and the direction test at
-/// the grid saying whether the Join moves. No section is solved here.
+/// original rail wholly off, the end where the Join moves joined to that
+/// adjacent round, and the direction test at the grid saying whether the
+/// Join moves. The retained end keeps its own corner: a Join, or an open
+/// end where the round meets its end face (a floor round can take a
+/// pocket's whole wall). The Join carries the grid vertex's zone to the
+/// rail's acceptance only where the vertex is proved retained beside the
+/// rail ([`retained_zone`]). No section is solved here.
 ///
 /// # Errors
-/// Those of the topology queries and [`grid_contact`]; a non-finite
-/// offset at the grid.
+/// Those of the topology queries, [`grid_contact`] and [`retained_zone`];
+/// a non-finite offset or travel at the grid.
 fn grid_sides(
     k: &Kernel,
     target: &mut Brep,
@@ -1860,11 +1974,9 @@ fn grid_sides(
     let (Some(a), Some(b)) = edge::start_end_vertices(target, inputs.edge)? else {
         return Ok(out);
     };
-    if a == b
-        || [a, b]
-            .iter()
-            .any(|v| ends.iter().filter(|pair| pair.contains(v)).count() != 2)
-    {
+    // the rounds whose edge ends at `v`, this one among them
+    let rounds_at = |v: &VertexId| ends.iter().filter(|pair| pair.contains(v)).count();
+    if a == b || [a, b].iter().any(|v| !matches!(rounds_at(v), 1 | 2)) {
         return Ok(out);
     }
     for (rail, (&face, candidates)) in inputs.faces.iter().zip(&sides.candidates).enumerate() {
@@ -1893,6 +2005,12 @@ fn grid_sides(
             {
                 continue;
             }
+            // The Join moves at the end away from the rolled-over seam, where the adjacent
+            // round takes over the original end section.
+            let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
+            if rounds_at(&at) != 2 {
+                continue;
+            }
             let Some(from) = edge::edgeuse_of_face(target, other.edge, Some(face))? else {
                 continue;
             };
@@ -1913,51 +2031,76 @@ fn grid_sides(
             let Some(next) = eu1::edge(target, to)? else {
                 continue;
             };
-            let Some((distance, slope, speed)) = grid_contact(k, target, inputs, rail, grid, next)?
-            else {
+            let Some(ahead) = grid_contact(k, target, inputs, rail, grid, next)? else {
                 continue;
             };
+            let (distance, slope) = (ahead.distance, ahead.slope);
             if !distance.is_finite() || !slope.is_finite() {
                 return Err(defect("non-finite offset at a tangent grid", SM_ERR));
             }
-            // The outgoing corner has two seams. The incoming
-            // seam r.edge is tangent to the second of them, but
-            // can be straight where its continuation is curved.
-            let Some(corner_face) = eu1::face(target, beyond)? else {
-                continue;
-            };
-            let corner_edges = crate::topology::vertex::edges(target, grid, Some(corner_face))?;
-            let [first, second] = corner_edges.as_slice() else {
-                continue;
-            };
-            let exit = if *first == next {
-                *second
-            } else if *second == next {
-                *first
+            // Where the distance falls behind the grid both contacts lie on
+            // the surviving triangle: on the incoming seam that `next`
+            // continues, and on r.edge. Ahead of it the crossing lies on
+            // the other seam of the new face, tangent to r.edge but with
+            // its own curvature.
+            let behind = distance * slope >= 0.;
+            let crossing = if behind {
+                None
             } else {
-                continue;
-            };
-            let Some((_, across, across_speed)) =
-                grid_contact(k, target, inputs, rail, grid, exit)?
-            else {
-                continue;
+                let Some(corner_face) = eu1::face(target, beyond)? else {
+                    continue;
+                };
+                let corner_edges = crate::topology::vertex::edges(target, grid, Some(corner_face))?;
+                let [first, second] = corner_edges.as_slice() else {
+                    continue;
+                };
+                let exit = if *first == next {
+                    *second
+                } else if *second == next {
+                    *first
+                } else {
+                    continue;
+                };
+                let Some(crossing) = grid_contact(k, target, inputs, rail, grid, exit)? else {
+                    continue;
+                };
+                if !ahead.speed.is_finite() || !crossing.speed.is_finite() {
+                    return Err(defect("non-finite travel at a tangent grid", SM_ERR));
+                }
+                Some(crossing)
             };
             let near =
                 distance.abs() <= solver.base().approx_tol_3d + edge::tolerance(target, r.edge)?;
-            let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
-            if !speed.is_finite() || !across_speed.is_finite() {
-                return Err(defect("non-finite travel at a tangent grid", SM_ERR));
-            }
-            // Never share if the second contact is already beyond
-            // the combined query zones of the grid and the seam at
-            // part precision. The incoming vertex can still carry a
-            // much wider fit from an earlier round.
+            // The old vertex may carry a wider fit. Compare the contacts
+            // with the zones of the grid and a seam at part precision.
+            // As for the individual travel estimates, the subsequent rail
+            // solve must prove the split.
+            let reach = 2. * target.tolerance();
+            let zone = crate::topology::vertex::tolerance(target, grid)?;
+            // Behind the grid the vertex survives beside the rail, so
+            // each contact is measured against it, on its own seam and
+            // by where the gap changes sign. Only that proof carries the
+            // zone on to the rail's acceptance (`grid_departure`).
+            let body: &Brep = target;
+            let seams = |radius: f64| -> Result<bool> {
+                let at = (grid, distance);
+                let on = |seam| contact_within(k, body, inputs, rail, at, seam, radius);
+                Ok(on(other.edge)? && on(r.edge)?)
+            };
+            let retained = retained_zone(distance, body.tolerance(), behind, zone, seams)?;
             let shared = distance.abs() <= EFF_ZERO
                 || (distance.abs() <= target.tolerance()
-                    && distance.abs() <= 2. * target.tolerance() * speed.min(across_speed)
-                    && distance.abs()
-                        <= crate::topology::vertex::tolerance(target, grid)?
-                            * slope.abs().min(across.abs()));
+                    && match &crossing {
+                        None => retained.is_some(),
+                        // Ahead of it the round cuts the vertex off. Even
+                        // when both contacts are near it their own zones can
+                        // be disjoint, so measure them against each other.
+                        Some(crossing) => {
+                            distance.abs() <= reach * ahead.speed.min(crossing.speed)
+                                && distance.abs() <= zone * slope.abs().min(crossing.slope.abs())
+                                && ahead.on_seam().distance(crossing.on_seam()) <= reach
+                        }
+                    });
             out.push(GridSide {
                 rail,
                 rollover: *r,
@@ -1971,11 +2114,12 @@ fn grid_sides(
                 join: GridJoin {
                     grid,
                     shared,
+                    retained,
                     from,
                     to,
                 },
                 old_join_last: [u, v].contains(&a),
-                moves: shared || distance * slope < 0.,
+                moves: shared || !behind,
             });
         }
     }
@@ -3183,11 +3327,7 @@ fn grid_departure(
         middle,
         point,
         margin,
-        if join.shared {
-            target.tolerance()
-        } else {
-            EFF_ZERO
-        },
+        departure_zones(join, target.tolerance()),
     );
     if !departs {
         return Ok(false);
@@ -3199,6 +3339,19 @@ fn grid_departure(
     // the line (its tolerance, at least the body's, as `rail_within_face`
     // takes an edge's zone), which the margin leaves room for
     support_behind_seam(target, orig, &plane, ctx.tolerance.max(seam_tol))
+}
+
+/// How far from the grid [`departs_line`] lets a Join's fitted rail end, `[end, crossing]`:
+/// its terminal pole, and the rail where it may run across the seam. A Join not shared ends
+/// clear of the grid; a shared one within the `part` tolerance, its crossing too. Only a
+/// vertex [`grid_sides`] proved retained (`GridJoin::retained`) lets the crossing reach that
+/// vertex's zone as read then, never less than `part`.
+fn departure_zones(join: GridJoin, part: f64) -> [f64; 2] {
+    match (join.shared, join.retained.filter(|zone| zone.is_finite())) {
+        (false, _) => [EFF_ZERO; 2],
+        (true, None) => [part; 2],
+        (true, Some(zone)) => [part, zone.max(part)],
+    }
 }
 
 /// The plane [`departs_line`] separates a rail by: through the seam's line (`origin`, unit
@@ -3375,9 +3528,11 @@ fn plane_hull_behind_seam(
 /// less the margin changes sign no more often than its poles' do (the
 /// Bernstein basis diminishes variation). That arc is the contact's own
 /// approach, about the margin over the sine of its angle to the seam
-/// long, so no length bounds it; its points behind the plane lie within
-/// `end_zone` of the grid. Each pole is read once, so the proof costs no
-/// more than making the pieces, whatever their count, and needs no budget.
+/// long, so no length bounds it. Behind the plane its terminal pole lies
+/// within `end_zone` of the grid and its crossing of the plane within
+/// `crossing_zone` ([`departure_zones`]). Each pole is read once, so the
+/// proof costs no more than making the pieces, whatever their count, and
+/// needs no budget.
 fn departs_line(
     pieces: &[RailPiece],
     origin: Point3,
@@ -3385,7 +3540,7 @@ fn departs_line(
     middle: Point3,
     grid: Point3,
     margin: f64,
-    end_zone: f64,
+    [end_zone, crossing_zone]: [f64; 2],
 ) -> bool {
     use crate::nurbs::math::gamma;
     let Some(seam) = SeamPlane::new(origin, direction, middle) else {
@@ -3438,7 +3593,7 @@ fn departs_line(
             let inside = if lower > 0. {
                 reach <= margin.max(end_zone)
             } else {
-                reach + (-lower) * max_slope <= end_zone
+                reach <= end_zone && reach + (-lower) * max_slope <= crossing_zone
             };
             if !inside {
                 return false;
@@ -4680,6 +4835,28 @@ mod tests {
         }
     }
 
+    /// A round at an open end of a chain borders the grid alone (`grid_sides` moves its
+    /// Join at the end it shares): the chain is ranked from its interior out, at either end,
+    /// and its middle round is traced first. Control: with no round at a grid nothing is
+    /// ranked and the solvers keep their slots.
+    #[test]
+    fn an_end_round_at_a_grid_ranks_its_chain() {
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let chain: [Pick; 3] = [
+            (0, ROUND, &[1, 2]),
+            (1, ROUND, &[2, 3]),
+            (2, ROUND, &[3, 4]),
+        ];
+        for end in [0, 2] {
+            let ranks = rank_picks(&chain, &[end]).2;
+            let depths: Vec<_> = ranks.values().map(|r| r.2).collect();
+            assert_eq!(depths, [Reverse(0), Reverse(1), Reverse(0)], "{end}");
+            assert_eq!(trace_order(&chain, &[end]).0, [s(1), s(0), s(2)], "{end}");
+        }
+        assert!(rank_picks(&chain, &[]).2.is_empty());
+        assert_eq!(trace_order(&chain, &[]).0, [s(0), s(1), s(2)]);
+    }
+
     /// The origin of the 10 mm box of [`settled`].
     const ORIGIN: [f64; 3] = [0.; 3];
 
@@ -5498,6 +5675,7 @@ mod tests {
                 join: GridJoin {
                     grid,
                     shared: false,
+                    retained: None,
                     from: EdgeuseId::from_index(0),
                     to: EdgeuseId::from_index(1),
                 },
@@ -5536,7 +5714,7 @@ mod tests {
             Vec3::Y,
             Vec3::ZERO,
             0.1,
-            1e-5
+            [1e-5; 2]
         ));
     }
 
@@ -5559,7 +5737,7 @@ mod tests {
                 Vec3::new(0., (y + 0.2) / 2., 5.),
                 grid,
                 0.1,
-                0.1,
+                [0.1; 2],
             )
         };
         for reverse in [false, true] {
@@ -5594,7 +5772,7 @@ mod tests {
                 Vec3::new(0., 1., 0.),
                 grid,
                 0.1,
-                EFF_ZERO,
+                [EFF_ZERO; 2],
             )
         };
         assert!(check(vec![first, clear, last]));
@@ -5610,6 +5788,198 @@ mod tests {
         assert!(!check(vec![first, [0., 0.19, 0., 2.], last]));
         assert!(!check(vec![first, [0., 1., 0., -1.], last]));
         assert!(!check(vec![first, [0., f64::NAN, 0., 1.], last]));
+    }
+
+    fn grid_join(grid: VertexId, shared: bool, retained: Option<f64>) -> GridJoin {
+        GridJoin {
+            grid,
+            shared,
+            retained,
+            from: crate::topology::EdgeuseId::from_index(0),
+            to: crate::topology::EdgeuseId::from_index(1),
+        }
+    }
+
+    /// `grid_sides`'s proof that the vertex survives beside the rail: behind the grid only,
+    /// with a gap that has a sign and lies within the part tolerance, and both seams' sign
+    /// change within the smaller of the vertex zone and two parts.
+    #[test]
+    fn only_a_proved_retained_vertex_carries_its_zone() {
+        let part = 1e-6;
+        let ask = |distance: f64, behind: bool, zone: f64, proved: bool| {
+            let mut asked = None;
+            let got = retained_zone(distance, part, behind, zone, |radius| {
+                asked = Some(radius);
+                Ok(proved)
+            });
+            (got.unwrap(), asked)
+        };
+        assert_eq!(ask(5e-7, true, 4e-6, true), (Some(4e-6), Some(2. * part)));
+        assert_eq!(ask(-5e-7, true, 1.5e-6, true), (Some(1.5e-6), Some(1.5e-6)));
+        // a seam without the sign change
+        assert_eq!(ask(5e-7, true, 4e-6, false), (None, Some(2. * part)));
+        // the vertex cut off ahead of the grid, a gap past the part, a gap with no sign
+        for (distance, behind) in [
+            (5e-7, false),
+            (2e-6, true),
+            (EFF_ZERO / 2., true),
+            (0., true),
+        ] {
+            assert_eq!(ask(distance, behind, 4e-6, true), (None, None));
+        }
+        let failed = retained_zone(5e-7, part, true, 4e-6, |_| Err(defect("seam", SM_ERR)));
+        assert!(failed.is_err());
+    }
+
+    /// The seam is the z axis, the grid the origin, the rail's far pole (0, 0.1, 1): a slope
+    /// of about 10.05. A terminal pole across the seam must be within the part of the grid,
+    /// and the crossing it bounds within the zone a retained vertex carried, else the part.
+    #[test]
+    fn only_a_proved_retained_vertex_lets_the_rail_cross_inside_its_zone() {
+        let (part, zone) = (1e-3, 1e-2);
+        let departs = |end: [f64; 3], join: GridJoin, reverse: bool| {
+            let mut h = vec![[end[0], end[1], end[2], 1.], [0., 0.1, 1., 1.]];
+            if reverse {
+                h.reverse();
+            }
+            departs_line(
+                &[RailPiece {
+                    h,
+                    err: 0.,
+                    depth: 0,
+                }],
+                Vec3::ZERO,
+                Vec3::Z,
+                Vec3::new(0., 0.05, 0.5),
+                Vec3::ZERO,
+                part,
+                departure_zones(join, part),
+            )
+        };
+        let on_grid = [0.; 3];
+        // crossing 5.5e-4, within the part
+        let control = [0., -5e-5, 0.];
+        // crossing 5.5e-3, past the part and within the zone
+        let in_zone = [0., -5e-4, 0.];
+        // the pole 1.5e-3 from the grid, its crossing 2.5e-3
+        let far_end = [0., -1e-4, 1.5e-3];
+        // the pole within the part, its crossing 1.09e-2
+        let far_crossing = [0., -9.9e-4, 0.];
+        let at = VertexId::from_index(0);
+        for reverse in [false, true] {
+            let check = |join: GridJoin, expected: [bool; 5]| {
+                let got = [on_grid, control, in_zone, far_end, far_crossing]
+                    .map(|end| departs(end, join, reverse));
+                assert_eq!(got, expected, "{join:?}, reversed {reverse}");
+            };
+            check(
+                grid_join(at, true, Some(zone)),
+                [true, true, true, false, false],
+            );
+            // a vertex cut off, or shared by a gap within EFF_ZERO, carries no zone
+            check(grid_join(at, true, None), [true, true, false, false, false]);
+            check(
+                grid_join(at, false, None),
+                [true, false, false, false, false],
+            );
+            check(
+                grid_join(at, false, Some(zone)),
+                [true, false, false, false, false],
+            );
+            // a zone below the part or not finite keeps the part
+            for odd in [1e-4, f64::INFINITY, f64::NAN] {
+                check(
+                    grid_join(at, true, Some(odd)),
+                    [true, true, false, false, false],
+                );
+            }
+        }
+    }
+
+    /// A rail ends at a corner of a box's straight seam. Its crossing is bounded by the zone
+    /// the Join carries from `grid_sides`, not by the vertex's tolerance on the body when
+    /// the rail is checked, grown or cut back since.
+    #[test]
+    fn grid_departure_takes_the_zone_the_join_carries_not_the_body_s() {
+        use crate::curve::curve::CurveKind;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let part = b.tolerance();
+        assert!(part > 0. && part < 1e-3, "{part}");
+        let face = b.faces().ids().next().unwrap();
+        let is_line = |e| {
+            let curve = edge::curve(&b, e).unwrap();
+            matches!(curve.map(Curve::kind), Some(CurveKind::Line(_)))
+        };
+        let seam = face_p4::edges(&b, face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| is_line(e))
+            .unwrap();
+        let orig = edge::faces(&b, seam, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| f != face)
+            .unwrap();
+        // the original face's trims as the grid's proof behind the seam reads them
+        let mut b = grid_trims(&k, b, orig);
+        let (Some(grid), Some(far)) = edge::start_end_vertices(&b, seam).unwrap() else {
+            panic!("box edge without ends");
+        };
+        let at = vertex::point(&b, grid).unwrap();
+        let axis = (vertex::point(&b, far).unwrap() - at).unitize().unwrap();
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        // into the face from the seam: the original face, square to it, lies in the plane
+        let centre = Point2::new(
+            0.5 * (domain.min.x + domain.max.x),
+            0.5 * (domain.min.y + domain.max.y),
+        );
+        let inward = surface.evaluate_point(&k, centre).unwrap() - at;
+        let n = (inward - axis * inward.dot(axis)).unitize().unwrap();
+        let curve = edge::curve(&b, seam).unwrap().unwrap().clone();
+        let ctx = RailEndCheck {
+            rail: seam,
+            face,
+            orig_face: Some(orig),
+            surface: &surface,
+            face_domain: &domain,
+            domain: &domain,
+            curve: &curve,
+            lo: 0.,
+            hi: 1.,
+            surface_tol: part,
+            tolerance: part,
+            gap: 3. * part,
+        };
+        let middle = at + n * 0.05 + axis * 0.5;
+        let departs = |b: &Brep, across: f64, join: GridJoin| {
+            let pole = |q: Point3| [q.x, q.y, q.z, 1.];
+            let pieces = [RailPiece {
+                h: vec![pole(at + n * across), pole(at + n * 0.1 + axis)],
+                err: 0.,
+                depth: 0,
+            }];
+            grid_departure(b, &ctx, join, middle, &pieces).unwrap()
+        };
+        // crossings of about 0.55 and 5.5 parts
+        let (control, crossing) = (-0.05 * part, -0.5 * part);
+        let carried = |zone: f64| grid_join(grid, true, Some(zone));
+        vertex::set_tolerance(&mut b, grid, 10. * part, false, false).unwrap();
+        assert!(departs(&b, control, grid_join(grid, true, None)));
+        assert!(!departs(&b, crossing, grid_join(grid, true, None)));
+        assert!(!departs(&b, crossing, grid_join(grid, false, None)));
+        assert!(departs(&b, crossing, carried(10. * part)));
+        assert!(!departs(&b, crossing, carried(2. * part)));
+        vertex::set_tolerance(&mut b, grid, part, false, false).unwrap();
+        assert!(departs(&b, crossing, carried(10. * part)));
+        assert!(!departs(&b, crossing, grid_join(grid, true, None)));
     }
 
     /// A rail with a NaN control point gives no pieces, and a piece with one no ball: the
@@ -5721,7 +6091,7 @@ mod tests {
                 middle,
                 origin,
                 0.01,
-                EFF_ZERO,
+                [EFF_ZERO; 2],
             );
             let seam = SeamPlane::new(origin, Vec3::X, middle).unwrap();
             (departs, plane_hull_behind_seam(&wall, &tri, &seam, 1e-6))
@@ -5839,6 +6209,7 @@ mod tests {
         let join = GridJoin {
             grid,
             shared: false,
+            retained: None,
             from: uses[0],
             to: uses[1],
         };
@@ -5856,7 +6227,7 @@ mod tests {
                 middle,
                 corner,
                 margin,
-                EFF_ZERO,
+                [EFF_ZERO; 2],
             );
             let proved = grid_departure(&b, &ctx, join, middle, &pieces).unwrap();
             (alone, proved)
@@ -5981,13 +6352,14 @@ mod tests {
         let join = GridJoin {
             grid: s.grid,
             shared,
+            retained: None,
             from: uses[0],
             to: uses[1],
         };
         let pieces = polyline(rail);
-        let zone = if shared { tol } else { EFF_ZERO };
+        let zones = departure_zones(join, tol);
         let (origin, axis) = (line.line_point(), line.line_vector());
-        let alone = departs_line(&pieces, origin, axis, middle, s.corner, s.margin, zone);
+        let alone = departs_line(&pieces, origin, axis, middle, s.corner, s.margin, zones);
         let proved = grid_departure(&s.b, &ctx, join, middle, &pieces).unwrap();
         (alone, proved)
     }
@@ -6081,7 +6453,7 @@ mod tests {
         let origin = Point3::new(0., 0., 0.);
         let (end, middle) = (Point3::new(0.8, 0.04, 0.), Point3::new(0.4, 0.02, 0.));
         let leg = [segment(origin, end)];
-        let departs = departs_line(&leg, origin, Vec3::X, middle, origin, 0.01, EFF_ZERO);
+        let departs = departs_line(&leg, origin, Vec3::X, middle, origin, 0.01, [EFF_ZERO; 2]);
         assert!(departs);
         let seam = SeamPlane::new(origin, Vec3::X, middle).unwrap();
         let tri = [(0., 0.), (1., 0.), (0., 1.)].map(|(u, v)| (Point2::new(u, v), 0.));
@@ -6114,7 +6486,7 @@ mod tests {
         }
         let departs = |points: &[Point3]| {
             let (pieces, o, middle) = (polyline(points), Vec3::ZERO, Point3::new(0., 1., 0.));
-            departs_line(&pieces, o, Vec3::Z, middle, o, 0.1, EFF_ZERO)
+            departs_line(&pieces, o, Vec3::Z, middle, o, 0.1, [EFF_ZERO; 2])
         };
         assert_eq!(points.len(), RAIL_PIECES + 2);
         assert!(departs(&points));

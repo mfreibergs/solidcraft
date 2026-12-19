@@ -125,6 +125,7 @@ pub(crate) fn seam_pair(
         passage: crate::blend::fillet_solver::p1::GridJoin {
             grid: vertex,
             shared: false,
+            retained: None,
             from,
             to,
         },

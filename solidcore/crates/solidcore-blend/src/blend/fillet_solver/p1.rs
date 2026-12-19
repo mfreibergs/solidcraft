@@ -651,6 +651,11 @@ pub(crate) struct GridJoin {
     pub(crate) grid: VertexId,
     /// The two contacts are inside the same vertex zone.
     pub(crate) shared: bool,
+    /// The grid's vertex zone as `grid_sides` read it, where the vertex survives beside the
+    /// rail and each contact was proved on its own seam within that zone and twice the part
+    /// tolerance. `None` for a vertex cut off, a Join shared only by a gap below `EFF_ZERO`, or
+    /// one not shared.
+    pub(crate) retained: Option<f64>,
     /// Side edge use on the original triangular support.
     pub(crate) from: EdgeuseId,
     /// Its continuation on the new support.

@@ -6602,6 +6602,7 @@ mod tests {
         let passage = GridJoin {
             grid: VertexId::from_index(3),
             shared: false,
+            retained: None,
             from,
             to,
         };
@@ -7483,6 +7484,7 @@ mod tests {
             let join = GridJoin {
                 grid,
                 shared: false,
+                retained: None,
                 from,
                 to: uses[0],
             };
