@@ -231,7 +231,7 @@ pub enum BlendFailure {
     /// positive (an angle so small the second underflows to 0), offsets that overflow,
     /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
-    /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
+    /// distances, or distances whose feet cross; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
@@ -965,9 +965,10 @@ pub enum BlendFailure {
     },
     /// At a blending corner a rail meets the side edge `edge` nowhere: every guess along
     /// the side edge, again with a doubled extension, and every continuation of the side
-    /// edge past its far end found no point where the rail crosses it. An empty search
-    /// ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other corners the same miss is a
-    /// vertex status the corner analyses, not a failure.)
+    /// edge past its far end found no point where the rail crosses it. Also at a Join across
+    /// a tangent grid, where the adjacent round's rail meets the continuation `edge` at none
+    /// of its guesses. An empty search ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other
+    /// corners the same miss is a vertex status the corner analyses, not a failure.)
     RailEndMissesSideEdge {
         /// The side edge of the body.
         edge: crate::topology::EdgeId,
@@ -2075,7 +2076,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {

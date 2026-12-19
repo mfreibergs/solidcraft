@@ -523,6 +523,17 @@ impl FilletSurfaceGenerator {
                 ));
             }
         }
+        // (a round square to its edge: the circles in its stations' planes, about the
+        // centre line through both rails)
+        if let (Self::Circular(g), Some(ball), Some(center)) =
+            (&*self, ball, center_line.as_deref_mut())
+        {
+            if ball.square_to_edge() {
+                return g
+                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
+                    .map(|s| (Surface::from(s), None));
+            }
+        }
         let uv = [uv1, uv2];
         let [s1, s2] = surfaces;
         let [uv1, uv2] = uv;
@@ -633,6 +644,19 @@ pub struct RolledEdge {
     pub fan: FanParameter,
 }
 
+/// The side edge at a Join continues across two tangent seams.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridJoin {
+    /// Vertex common to the side edge and its continuation.
+    pub(crate) grid: VertexId,
+    /// The two contacts are inside the same vertex zone.
+    pub(crate) shared: bool,
+    /// Side edge use on the original triangular support.
+    pub(crate) from: EdgeuseId,
+    /// Its continuation on the new support.
+    pub(crate) to: EdgeuseId,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
@@ -723,6 +747,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
+    /// sizes along the faces' curves on an exact section
+    /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
+    /// round's exact conic between faces that bend in the section is built only from those.
+    pub chamfer_on_curves: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -743,6 +772,14 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The side edge use at a Join on a triangular support and its continuation
+    /// on the rolled face across a four-edge tangent grid.
+    pub(crate) grid_join: Option<GridJoin>,
+    /// Grid at a rail end. Also present on the adjoining round, and
+    /// before the triangular support has been consumed.
+    pub(crate) grid_end: Option<VertexId>,
+    /// The neighbouring round whose rail changes support inside the trace.
+    pub(crate) trace_across_grid: bool,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -919,11 +956,15 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            grid_join: None,
+            grid_end: None,
+            trace_across_grid: false,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_on_curves: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
@@ -1060,6 +1101,22 @@ impl FilletSolver {
     #[must_use]
     pub const fn this_approx_tol_3d(&self) -> f64 {
         self.approx_tol_3d
+    }
+
+    // Two independently traced rails meet their re-evaluated end
+    // sections at the split. Allocate a quarter of the error to each
+    // contact. Classify using the same budget as the trace, otherwise
+    // a close pass at the vertex can swallow the crossing of the edge.
+    pub(crate) fn grid_contact_tol(tol: f64) -> f64 {
+        tol * 0.25
+    }
+
+    pub(crate) fn trace_tol(&self) -> f64 {
+        if self.trace_across_grid {
+            Self::grid_contact_tol(self.approx_tol_3d)
+        } else {
+            self.approx_tol_3d
+        }
     }
 
     /// `GetThisAngTolRad`.
@@ -2681,6 +2738,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
     /// is a [`VariableRadiusFs`].
     fn variable_radius_mut(&mut self) -> Option<&mut VariableRadiusFs> {
         None
+    }
+
+    /// Not upstream: the round a variable-radius solver's law builds
+    /// ([`crate::blend::fillet_law::RoundSection`]); the rolling ball for every other
+    /// solver.
+    fn round_section(&self) -> crate::blend::fillet_law::RoundSection {
+        crate::blend::fillet_law::RoundSection::RollingBall
     }
 
     /// `GetRadiusCornerParameters` (virtual, the fork's 6eecf04): the parameters on the
