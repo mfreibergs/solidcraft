@@ -482,6 +482,9 @@ struct SessionObjects<'target> {
     second_base: Option<SecondBase<'target>>,
     pseudo: FilletBrep,
     intermediate: Option<Brep>,
+    /// A grid chain fitted at part accuracy shares the intermediate body with a
+    /// coarser selection. Each solver supplies only its own faces' creation fit.
+    local_face_fit: Option<f64>,
     insertion_curves: insertion::curves::InsertionCurves,
     notification_records: crate::topology::topology::NotifyRecords,
     solvers: Vec<Option<SolverObject>>,
@@ -612,6 +615,50 @@ fn require_grid_rollover(pseudo: &FilletBrep, vertices: &[VertexId]) -> Result<(
 }
 
 impl SessionObjects<'_> {
+    fn fit_rounds(&mut self, selected: impl Fn(usize) -> bool) -> bool {
+        // the band is for constant-radius rounds, every solver of the blend of circular
+        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
+        // (a linear section, or one with a chamfer's definition) in this band has faces that
+        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
+        // apart by about the level-2 check's own limit, more or less as the size moves, so
+        // whether its body checks is not something to build on
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        let round = |solver: &SolverObject| {
+            let base = solver.base();
+            matches!(solver, SolverObject::ConstantRadius(_))
+                && base.chamfer.is_none()
+                && base.fsg.as_ref().is_some_and(|fsg| {
+                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+                })
+        };
+        if !self
+            .solvers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| selected(*i))
+            .filter_map(|(_, slot)| slot.as_ref())
+            .all(round)
+        {
+            return false;
+        }
+        let tol = self.target.tolerance();
+        let mut coarser = false;
+        // every selected solver: a rail's ends are its neighbours' ends too, and a
+        // neighbour fitted coarser would merge them
+        for (i, slot) in self.solvers.iter_mut().enumerate() {
+            if !selected(i) {
+                continue;
+            }
+            let Some(solver) = slot else { continue };
+            let ops = ball_regular::ops_of(solver);
+            if ops.solver().approx_tol_3d > tol {
+                ops.solver_mut().approx_tol_3d = tol;
+                coarser = true;
+            }
+        }
+        coarser
+    }
+
     /// (not upstream, #21937) Whether the band of solver `from`, on `edge`, runs on past its
     /// end at `at` onto material it keeps: along the tangent chain of blended convex edges
     /// that go on smoothly from it there (one at each vertex; none where two do), the first
@@ -2255,6 +2302,7 @@ impl<'target> FilletSession<'target> {
                 second_base,
                 pseudo,
                 intermediate: None,
+                local_face_fit: None,
                 insertion_curves: insertion::curves::InsertionCurves::default(),
                 notification_records: crate::topology::topology::NotifyRecords::new(),
                 solvers: Vec::new(),
@@ -6019,36 +6067,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
-        // the band is for constant-radius rounds, every solver of the blend of circular
-        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
-        // (a linear section, or one with a chamfer's definition) in this band has faces that
-        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
-        // apart by about the level-2 check's own limit, more or less as the size moves, so
-        // whether its body checks is not something to build on
-        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
-        let round = |solver: &SolverObject| {
-            let base = solver.base();
-            matches!(solver, SolverObject::ConstantRadius(_))
-                && base.chamfer.is_none()
-                && base.fsg.as_ref().is_some_and(|fsg| {
-                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
-                })
-        };
-        if !self.solvers.iter().flatten().all(round) {
-            return Ok(false);
-        }
-        let tol = self.target.tolerance();
-        let mut coarser = false;
-        // every solver of the blend: a rail's ends are its neighbours' ends too, and a
-        // neighbour fitted coarser would merge them
-        for solver in self.solvers.iter_mut().flatten() {
-            let ops = ball_regular::ops_of(solver);
-            if ops.solver().approx_tol_3d > tol {
-                ops.solver_mut().approx_tol_3d = tol;
-                coarser = true;
-            }
-        }
-        Ok(coarser)
+        Ok(self.fit_rounds(|_| true))
     }
 
     fn creation_circle_tops(
@@ -6902,6 +6921,17 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         );
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
         crate::topology::brep::p3::seed_records(&mut self.notification_records, &body, &key_of);
+        // A body-wide raise also widens every vertex already made. A disjoint
+        // pick could then stitch the ends of a short grid rail to each other.
+        // Decide before the first face, so neither the pick order nor a prior
+        // build of this session determines the zones.
+        let part = self.target.tolerance();
+        let mut solvers = self.solvers.iter().flatten().map(SolverObject::base);
+        self.local_face_fit = (solvers
+            .clone()
+            .any(|s| s.grid_end.is_some() && s.approx_tol_3d <= part)
+            && solvers.any(|s| s.approx_tol_3d > part))
+        .then_some(part);
         self.intermediate = Some(body);
         Ok(FilletObject::IntermediateBrep)
     }
@@ -7285,6 +7315,13 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         };
         Ok(self.solver(id)?.base().approx_tol_3d)
     }
+    fn faces_use_local_fit(&mut self, fit: f64) -> bool {
+        if let Some(local) = self.local_face_fit.as_mut() {
+            *local = fit;
+            return true;
+        }
+        false
+    }
     fn faces_bevel_gap_tolerance_cap(
         &self,
         k: &Kernel,
@@ -7461,7 +7498,13 @@ impl SessionObjects<'_> {
             .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
         crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
-        crate::topology::brep::p3::with_lent_context(k, |k, context| {
+        // Set only the default for newly constructed entities. Existing faces
+        // and their edges and vertices retain the zones they were built with.
+        let shared = body.tolerance();
+        if let Some(fit) = self.local_face_fit {
+            body.set_tolerance(fit);
+        }
+        let result = crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
                 attributes: &mut self.attributes,
@@ -7470,7 +7513,11 @@ impl SessionObjects<'_> {
             };
             self.pseudo
                 .make_face_brep_with_solver(k, id, sid, solver, body, &mut env)
-        })?
+        });
+        if self.local_face_fit.is_some() {
+            body.set_tolerance(shared);
+        }
+        result?
     }
 }
 
@@ -12391,6 +12438,78 @@ mod tests {
                 .is_empty());
             set_pending(&mut session, true);
         }
+    }
+
+    /// A fine grid chain beside a coarser round lends each solver's creation fit to the
+    /// shared intermediate body only while its face is made. A face failing after the fit
+    /// is lent (a geometry with no surface: a recorded failure, so the build goes on) leaves
+    /// the body's tolerance, which the next solver and the stitch read, as it was, and no
+    /// face. A later build of the same session decides again: without the mix, no local fit.
+    #[test]
+    fn a_local_face_fit_is_lent_per_face_and_decided_per_build() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        // two edges with no common vertex: two rounds, no corner between them
+        let ends = |b: &Brep, e: EdgeId| {
+            [
+                crate::topology::edge::start_vertex(b, e).unwrap(),
+                crate::topology::edge::end_vertex(b, e).unwrap(),
+            ]
+        };
+        let first = target.edges().ids().next().unwrap();
+        let first_ends = ends(&target, first);
+        let second = target
+            .edges()
+            .ids()
+            .find(|&e| ends(&target, e).iter().all(|v| !first_ends.contains(v)))
+            .unwrap();
+        let grid = first_ends[0].unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[first, second], 0.5, 1, 1, 1.0)
+            .unwrap();
+        assert_eq!(session.objects.solvers.iter().flatten().count(), 2);
+        let part = session.objects.target.tolerance();
+        let coarse = 10.0 * part;
+        let mix = |session: &mut FilletSession<'_>, grid_end: Option<VertexId>| {
+            let mut live = session.objects.solvers.iter_mut().flatten();
+            let fine = live.next().unwrap().base_mut();
+            fine.grid_end = grid_end;
+            fine.approx_tol_3d = part;
+            live.next().unwrap().base_mut().approx_tol_3d = coarse;
+        };
+        let body = FilletObject::IntermediateBrep;
+
+        mix(&mut session, Some(grid));
+        session.objects.faces_new_brep(&mut k).unwrap();
+        assert_eq!(session.objects.local_face_fit, Some(part));
+        session
+            .objects
+            .faces_set_tolerance(&mut k, body, part)
+            .unwrap();
+        let shared = session.objects.faces_tolerance(&k, body).unwrap();
+        assert!(session.objects.faces_use_local_fit(coarse));
+
+        let fine = session.objects.solvers.iter().flatten().next().unwrap();
+        let geom = fine.base().fillet_geoms[0];
+        let pseudo = &mut session.objects.pseudo;
+        pseudo.geom_mut(geom).unwrap().fillet_surface = None;
+        let failed = session.objects.make_solver_face(&mut k, geom);
+        let err = failed.unwrap_err();
+        assert!(!err.is_unported_or_cancelled(), "{err:?}");
+        assert_eq!(session.objects.faces_tolerance(&k, body).unwrap(), shared);
+        let made = session.objects.intermediate.as_ref().unwrap();
+        let faces = crate::topology::brep::p1::faces(made, None).unwrap();
+        assert!(faces.is_empty());
+        assert_eq!(session.objects.target.tolerance(), part);
+
+        // a later build without a fine grid chain: the shared body is raised as before
+        mix(&mut session, None);
+        session.objects.faces_new_brep(&mut k).unwrap();
+        assert_eq!(session.objects.local_face_fit, None);
+        assert!(!session.objects.faces_use_local_fit(coarse));
     }
 
     /// Recovery solves a pending grid Join's vertex again for one round alone, the round

@@ -30442,6 +30442,25 @@ fn a_pocket_rim_tangent_to_a_cavity_wall_is_blended_up_to_the_wall() {
 }
 
 fn round_slot_floor(r: f64, reverse: bool) -> Body {
+    round_slot_floor_selection(r, |_, edges| {
+        if reverse {
+            edges.reverse();
+        }
+    })
+}
+
+fn round_slot_floor_selection(r: f64, select: impl FnOnce(&Body, &mut Vec<usize>)) -> Body {
+    let (cut, mut edges) = slot_floor_chain();
+    select(&cut, &mut edges);
+    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; edges.len()]);
+    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+    cut
+}
+
+/// The slot cut through a rounded floor, and the six edges of its
+/// floor's tangent chain, in chain order.
+fn slot_floor_chain() -> (Body, Vec<usize>) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -30466,17 +30485,368 @@ fn round_slot_floor(r: f64, reverse: bool) -> Body {
     .unwrap();
     let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
     let picks = [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
-    let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
+    let edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
         .unwrap()
         .members;
     assert_eq!(edges.len(), 6);
-    if reverse {
-        edges.reverse();
+    (cut, edges)
+}
+
+/// Where along each edge [`assert_same_slot_trims`] samples it.
+const SLOT_TRIM_STATIONS: [f64; 5] = [0., 0.25, 0.5, 0.75, 1.];
+
+fn assert_same_slot_trims(r: f64, first: Body, second: Body) {
+    let samples = |body: Body| {
+        let (_, order) = body.to_record().unwrap();
+        body.edge_samples(&order, &SLOT_TRIM_STATIONS).unwrap()
+    };
+    let (expected, actual) = (samples(first), samples(second));
+    match_slot_trims(&expected, &actual).unwrap_or_else(|why| panic!("R{r}: {why}"));
+}
+
+/// Pairs each expected edge with a distinct actual one through the same
+/// points at every station, either way round, whatever order either list
+/// is in: a matching grown by augmenting paths ([`augment_slot_trims`]),
+/// where a first fit taken can be the one a later edge needs. An edge
+/// without a sample at every station (`edge_samples` leaves an unmeasured
+/// edge empty, and an empty list zips with anything) fails, never matches.
+fn match_slot_trims(expected: &[Vec<[f64; 3]>], actual: &[Vec<[f64; 3]>]) -> Result<(), String> {
+    let stations = SLOT_TRIM_STATIONS.len();
+    if let Some(curve) = expected.iter().chain(actual).find(|c| c.len() != stations) {
+        return Err(format!("incomplete edge samples {curve:?}"));
     }
-    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, vec![false; 6]);
-    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
-    cut
+    if actual.len() != expected.len() {
+        return Err(format!("{} edges, not {}", actual.len(), expected.len()));
+    }
+    let matches = |a: &[f64; 3], b: &[f64; 3]| Vec3::from(*a).distance(Vec3::from(*b)) < 1e-8;
+    let same = |curve: &[[f64; 3]], other: &[[f64; 3]]| {
+        curve.iter().zip(other).all(|(a, b)| matches(a, b))
+            || curve.iter().rev().zip(other).all(|(a, b)| matches(a, b))
+    };
+    let fits: Vec<Vec<bool>> = expected
+        .iter()
+        .map(|curve| actual.iter().map(|other| same(curve, other)).collect())
+        .collect();
+    let mut partner: Vec<Option<usize>> = vec![None; actual.len()];
+    for (i, curve) in expected.iter().enumerate() {
+        if !augment_slot_trims(i, &fits, &mut vec![false; actual.len()], &mut partner) {
+            return Err(format!("missing edge through {curve:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Kuhn's augmenting path from expected edge `i`: an actual edge it fits
+/// that is free, or whose partner moves on to another. `partner[j]` is the
+/// expected edge holding actual edge `j`; `seen` the ones this search tried.
+fn augment_slot_trims(
+    i: usize,
+    fits: &[Vec<bool>],
+    seen: &mut [bool],
+    partner: &mut [Option<usize>],
+) -> bool {
+    for (j, &fit) in fits[i].iter().enumerate() {
+        if fit && !seen[j] {
+            seen[j] = true;
+            let held = partner[j];
+            if held.is_none_or(|k| augment_slot_trims(k, fits, seen, partner)) {
+                partner[j] = Some(i);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #47: an unmeasured edge (an empty sample list) matched any trim, since
+/// an empty list zips with anything. Any list without five samples now
+/// fails. Control: complete samples match forward and reversed.
+#[test]
+fn the_slot_trim_matcher_needs_every_station() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let (a, b) = (line(0.), line(1.));
+    let reversed: Vec<_> = b.iter().rev().copied().collect();
+    let complete = match_slot_trims(&[a.clone(), b.clone()], &[reversed, a.clone()]);
+    assert_eq!(complete, Ok(()));
+    assert!(match_slot_trims(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_err());
+    let unmeasured = match_slot_trims(&[a.clone(), vec![]], &[vec![], b.clone()]);
+    assert!(unmeasured.is_err());
+    for n in [0, 1, 4, 6] {
+        let short: Vec<_> = a.iter().copied().cycle().take(n).collect();
+        let alone = match_slot_trims(std::slice::from_ref(&short), std::slice::from_ref(&short));
+        let against = match_slot_trims(std::slice::from_ref(&a), &[short]);
+        assert!(alone.is_err() && against.is_err(), "{n}");
+    }
+}
+
+/// A first fit taken could be the partner a later edge needs, so the match
+/// failed or passed with the lists' order. Lines at y = 0 and 1.5e-8
+/// against 0.75e-8 and -0.75e-8 (points under 1e-8 apart are the same):
+/// y = 0 fits both, 1.5e-8 only 0.75e-8. Each order of each list pairs
+/// them, with an actual edge sampled backwards too. Control: 2.5e-8 fits
+/// neither.
+#[test]
+fn the_slot_trim_matcher_pairs_an_ambiguous_set_in_either_order() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let lines = |ys: &[f64]| -> Vec<_> { ys.iter().copied().map(line).collect() };
+    let orders = |[a, b]: [f64; 2]| [[a, b], [b, a]];
+    for e in orders([0., 1.5e-8]) {
+        for a in orders([0.75e-8, -0.75e-8]) {
+            let (want, mut got) = (lines(&e), lines(&a));
+            assert_eq!(match_slot_trims(&want, &got), Ok(()), "{e:?} {a:?}");
+            got[0].reverse();
+            assert_eq!(match_slot_trims(&want, &got), Ok(()), "{e:?} {a:?}");
+        }
+    }
+    let beyond = match_slot_trims(&lines(&[0., 2.5e-8]), &lines(&[0.75e-8, -0.75e-8]));
+    let why = beyond.unwrap_err();
+    assert!(why.starts_with("missing edge"), "{why}");
+}
+
+/// Every expected edge needs a partner of its own, not just a fit: lines at
+/// y = 0 and 0.5e-8 both fit only 0.25e-8 of 0.25e-8 and 1 (Hall's
+/// condition fails), refused in each order of each list though the counts
+/// agree and every sample is there. Control: each fits 0.25e-8 alone.
+/// Lists of unequal length are refused by their count though every
+/// expected edge has a distinct fit, and an edge with four samples or six
+/// by the station guard, before any pairing.
+#[test]
+fn the_slot_trim_matcher_needs_a_partner_for_every_edge() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let lines = |ys: &[f64]| -> Vec<_> { ys.iter().copied().map(line).collect() };
+    let alone = lines(&[0.25e-8]);
+    for e in [[0., 0.5e-8], [0.5e-8, 0.]] {
+        for a in [[0.25e-8, 1.], [1., 0.25e-8]] {
+            let why = match_slot_trims(&lines(&e), &lines(&a)).unwrap_err();
+            assert!(why.starts_with("missing edge"), "{e:?} {a:?}: {why}");
+        }
+        for y in e {
+            assert_eq!(match_slot_trims(&lines(&[y]), &alone), Ok(()), "{y}");
+        }
+    }
+    let two = lines(&[0., 1.5e-8]);
+    let three = lines(&[0.75e-8, -0.75e-8, 0.75e-8]);
+    let more = match_slot_trims(&two, &three);
+    assert_eq!(more, Err("3 edges, not 2".to_string()));
+    let fewer = match_slot_trims(&three, &two);
+    assert_eq!(fewer, Err("2 edges, not 3".to_string()));
+    for n in [4, 6] {
+        let mut uneven = lines(&[0.75e-8, -0.75e-8]);
+        uneven[0] = uneven[0].iter().copied().cycle().take(n).collect();
+        let why = match_slot_trims(&two, &uneven).unwrap_err();
+        assert!(why.starts_with("incomplete edge samples"), "{n}: {why}");
+    }
+}
+
+/// The cross-section of a pick of [`blend_per_edge`].
+type Section = solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+
+/// `cut` with its edges `picks` (by index) blended in one call of the
+/// kernel's per-edge entry on its in-memory copy ([`kernel_clone`]), each
+/// at its size and section, read back.
+fn blend_per_edge(cut: &Body, picks: &[(usize, f64, Section)]) -> Body {
+    use solidcore::blend::fillet_executive::api::fillet_edges_per_edge;
+    let (mut k, mut b) = kernel_clone(cut);
+    let edges: Vec<EdgeId> = picks.iter().map(|&(i, ..)| b.edge_list()[i]).collect();
+    let sizes: Vec<f64> = picks.iter().map(|p| p.1).collect();
+    let sections: Vec<_> = picks.iter().map(|p| p.2).collect();
+    fillet_edges_per_edge(&mut k, &mut b, &edges, &sizes, &sections, 1, 1.0).unwrap();
+    let store = AttributeStore::default();
+    let records = NotifyRecords::new();
+    let env = FromBrepEnv {
+        attributes: &store,
+        key_of: &loopuse::notify_ref,
+        records: &records,
+        curve_key: &|_: EdgeId| ObjectKey(0),
+        uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+        surface_key: &|_: FaceId| ObjectKey(0),
+    };
+    Body::from_smb(
+        write_brep_to_file(&k, Some(&b), &env, false).unwrap(),
+        false,
+    )
+    .unwrap()
+}
+
+/// #42: a disjoint linear chamfer in the same per-edge call leaves the
+/// floor chain's trace order canonical. The chain picked shuffled, with
+/// the chamfer first, has the trims of the chain picked in order with the
+/// chamfer last (`fillet_edges_per_edge`, as SolidCraft's mixed picks).
+#[test]
+fn a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer() {
+    all_fixes();
+    let (cut, chain) = slot_floor_chain();
+    // The front bottom edge, far from the slot and its floor.
+    let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
+    for r in [0.010, 0.099005, 0.0991] {
+        let rounds = |order: [usize; 6]| order.map(|i| (chain[i], r, Section::Circular));
+        let ordered = [rounds([0, 1, 2, 3, 4, 5]).as_slice(), &[chamfer]].concat();
+        let shuffled = [&[chamfer][..], &rounds([5, 3, 1, 0, 4, 2])].concat();
+        let first = blend_per_edge(&cut, &ordered);
+        let second = blend_per_edge(&cut, &shuffled);
+        for body in [&first, &second] {
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
+        }
+        assert_same_slot_trims(r, first, second);
+    }
+}
+
+/// The two halves of [`a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer`],
+/// each alone through the same per-edge entry: the chamfer of the front bottom edge (a
+/// valid pick of its own, far from the slot), and the floor chain with its sections listed
+/// per edge (one generator each, as beside the chamfer) in order and shuffled. Each builds
+/// a valid body, and the chain's trims do not depend on its pick order, so a failure of the
+/// mixed call is neither pick's own nor the entry's.
+#[test]
+fn a_disjoint_chamfer_and_the_grid_chain_each_build_alone_per_edge() {
+    all_fixes();
+    let (cut, chain) = slot_floor_chain();
+    let chamfer = blend_per_edge(&cut, &[(edge_at(&cut, [0., 10., 0.]), 1., Section::Linear)]);
+    assert!(chamfer.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.010, 0.099005, 0.0991] {
+        let rounds = |order: [usize; 6]| order.map(|i| (chain[i], r, Section::Circular));
+        let first = blend_per_edge(&cut, &rounds([0, 1, 2, 3, 4, 5]));
+        let second = blend_per_edge(&cut, &rounds([5, 3, 1, 0, 4, 2]));
+        for body in [&first, &second] {
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
+        }
+        assert_same_slot_trims(r, first, second);
+    }
+}
+
+/// #42's mixed call against its two halves alone on the same cut, at R0.099005: two pick
+/// orders of the mixed call agree when both lose a cut, this does not. Each cut takes out
+/// its witness wherever it is made and nowhere else: 0.01 off both faces of the slot nose's
+/// edge on the wall (the round's surface passes 0.041 from it), 0.1 off both faces of the
+/// front bottom edge (the chamfer's plane, set back 1, passes 0.71). Controls past both
+/// reaches stay. Each region's edges in the mixed call are its own operation's alone, and
+/// the other operation leaves them as cut (the control that the two share no face), so the
+/// faces, edges, vertices and volume each takes add up.
+#[test]
+fn a_disjoint_chamfer_and_the_grid_round_both_survive_their_mixed_call() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    type Samples = [Vec<[f64; 3]>];
+    // Where each cut is, by an edge's middle sample: by the front bottom edge, or in the slot.
+    fn by_chamfer(p: &[f64; 3]) -> bool {
+        p[1] < 12. && p[2] < 2.
+    }
+    fn by_slot(p: &[f64; 3]) -> bool {
+        p[0].abs() < 6. && p[1] > 15. && p[2] > 4.
+    }
+    // An edge without every sample is in every region, so the match refuses it.
+    fn region(edges: &Samples, near: fn(&[f64; 3]) -> bool) -> Vec<Vec<[f64; 3]>> {
+        let stations = SLOT_TRIM_STATIONS.len();
+        edges
+            .iter()
+            .filter(|e| e.len() != stations || near(&e[2]))
+            .cloned()
+            .collect()
+    }
+    all_fixes();
+    let r = 0.099005;
+    let (cut, chain) = slot_floor_chain();
+    let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
+    let rounds: Vec<_> = chain.iter().map(|&e| (e, r, Section::Circular)).collect();
+    let mixed = blend_per_edge(&cut, &[rounds.as_slice(), &[chamfer]].concat());
+    let chamfered = blend_per_edge(&cut, &[chamfer]);
+    let rounded = blend_per_edge(&cut, &rounds);
+    for body in [&chamfered, &rounded, &mixed] {
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+    let bodies = [&cut, &chamfered, &rounded, &mixed];
+    let samples = |body: &Body| {
+        let (_, order) = body.to_record().unwrap();
+        body.edge_samples(&order, &SLOT_TRIM_STATIONS).unwrap()
+    };
+    let [at_cut, at_chamfered, at_rounded, at_mixed] = bodies.map(samples);
+    let made_alone = |name: &str, near: fn(&[f64; 3]) -> bool, alone: &Samples, other: &Samples| {
+        let made = region(&at_mixed, near);
+        match_slot_trims(&region(alone, near), &made)
+            .unwrap_or_else(|why| panic!("{name}, mixed against alone: {why}"));
+        let unmade = region(&at_cut, near);
+        assert!(match_slot_trims(&unmade, &made).is_err(), "{name}: as cut");
+        match_slot_trims(&unmade, &region(other, near))
+            .unwrap_or_else(|why| panic!("{name}, moved by the other alone: {why}"));
+    };
+    made_alone("chamfer", by_chamfer, &at_chamfered, &at_rounded);
+    made_alone("slot", by_slot, &at_rounded, &at_chamfered);
+    let [cut_n, chamfered_n, rounded_n, mixed_n] = bodies.map(|b| b.counts().unwrap());
+    assert!(
+        (0..3).all(|i| mixed_n[i] + cut_n[i] == chamfered_n[i] + rounded_n[i]),
+        "{cut_n:?} {chamfered_n:?} {rounded_n:?} {mixed_n:?}"
+    );
+    let [v_cut, v_chamfered, v_rounded, v_mixed] = bodies.map(volume);
+    // four volumes, each at a relative 1e-8
+    let noise = 1e-7 * v_cut;
+    let (chamfer_takes, round_takes) = (v_cut - v_chamfered, v_cut - v_rounded);
+    assert!(
+        chamfer_takes > 4. * noise && round_takes > 4. * noise,
+        "{chamfer_takes} {round_takes}"
+    );
+    let both = v_cut - v_mixed;
+    assert!(
+        (both - chamfer_takes - round_takes).abs() < noise,
+        "{both} vs {chamfer_takes} + {round_takes}"
+    );
+    // Classified last: a classification may add trim curves to the body it reads.
+    let chamfer_witness = [0., 10.1, 0.1];
+    let round_witnesses = [[-4.01, 25.01, 10.5], [4.01, 25.01, 10.5]];
+    let controls = [[0., 10.2, 2.], [-4.2, 25.2, 10.5], [4.2, 25.2, 10.5]];
+    for (name, body, has_chamfer, has_round) in [
+        ("cut", &cut, false, false),
+        ("chamfered", &chamfered, true, false),
+        ("rounded", &rounded, false, true),
+        ("mixed", &mixed, true, true),
+    ] {
+        let taken = |made: bool| if made { Outside } else { Inside };
+        let class = |p: [f64; 3]| body.classify_point(p).unwrap();
+        assert_eq!(
+            class(chamfer_witness),
+            taken(has_chamfer),
+            "{name}: chamfer witness"
+        );
+        for p in round_witnesses {
+            assert_eq!(class(p), taken(has_round), "{name}: round witness {p:?}");
+        }
+        for p in controls {
+            assert_eq!(class(p), Inside, "{name}: control {p:?}");
+        }
+    }
+}
+
+/// Permute the actual solver inputs after tangent expansion. Reversing
+/// the two picks alone can still produce the same expanded order.
+#[test]
+fn a_tangent_grid_round_keeps_its_trims_when_the_chain_is_shuffled() {
+    all_fixes();
+    for r in [0.010, 0.099005, 0.0991] {
+        let shuffled = round_slot_floor_selection(r, |_, edges| {
+            let original = edges.clone();
+            for (slot, i) in edges.iter_mut().zip([5, 3, 1, 0, 4, 2]) {
+                *slot = original[i];
+            }
+        });
+        assert_same_slot_trims(r, round_slot_floor(r, false), shuffled);
+    }
+}
+
+/// Rounding the rim in the same operation puts a three-way corner
+/// at either end of the six-edge floor chain.
+#[test]
+fn a_tangent_grid_round_between_two_branches_keeps_its_trims() {
+    all_fixes();
+    let r = 0.2;
+    let with_rim = |reverse: bool| {
+        round_slot_floor_selection(r, |cut, edges| {
+            edges.extend(
+                [[0., 29., 11.], [-12., 25., 11.], [12., 25., 11.]].map(|p| edge_at(cut, p)),
+            );
+            if reverse {
+                edges.reverse();
+            }
+        })
+    };
+    assert_same_slot_trims(r, with_rim(false), with_rim(true));
 }
 
 /// A horizontal floor round (axis y=20, z=10) meets the rounded end
@@ -30580,13 +30950,17 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
         (crossing - 1.99e-5, false),
         (0.099, false),
         (0.099005, false),
+        (0.099005, true),
         (0.09901, false),
+        (0.09901, true),
         (crossing, false),
         (0.09903, false),
         (0.09903, true),
         (crossing + 2e-5, false),
         (0.09905, false),
+        (0.09905, true),
         (0.0991, false),
+        (0.0991, true),
         (0.245, false),
     ] {
         let cut = round_slot_floor(r, reverse);
@@ -30630,6 +31004,12 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
 
 /// A crossing closer than the part resolution has one topological
 /// vertex. Its two predicted contacts must both be within that zone.
+/// The edge-end check is the zone's, not each contact's: here both
+/// contacts lie under 1e-5 from the grid point (5.1e-6 at most), where
+/// the blend hands both rails over at the one vertex (`ends_in_grid_zone`),
+/// so one end there meets both. Each contact's own edge end is held at
+/// 1e-6 by [`a_floor_round_keeps_both_contacts_up_to_the_tangent_grid`]
+/// at radii where the two are apart.
 #[test]
 fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
     all_fixes();

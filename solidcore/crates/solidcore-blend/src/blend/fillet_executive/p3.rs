@@ -2782,6 +2782,13 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Actual solver resolution errors.
     fn faces_solver_tolerance(&self, solver: O) -> Result<f64>;
+    /// Use the capped creation fit for just this solver's faces. Return true
+    /// when the implementation supplies the fit locally and the shared body
+    /// must keep its own zones. Called before each solver, including a solver
+    /// at the part tolerance immediately following a coarser one.
+    fn faces_use_local_fit(&mut self, _fit: f64) -> bool {
+        false
+    }
     /// Upper bound on the intermediate B-rep's tolerance derived from any concave
     /// bevel-gap patch's `OnEdge` length so its endpoint tolerance balls stay disjoint
     /// through stitching, target trimming, and validation.
@@ -4802,7 +4809,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if let Some(cap) = gap_cap {
                 tolerance = tolerance.min(cap.max(target_tol));
             }
-            if access.faces_tolerance(k, fillet)? < tolerance
+            if !access.faces_use_local_fit(zone_tol3d(k, tolerance.max(target_tol)))
+                && access.faces_tolerance(k, fillet)? < tolerance
                 && access.faces_tolerance(k, fillet)? < tolerance
             {
                 // SM_USE_OLDTOL: repeated comparison and full SetTolerance defaults.

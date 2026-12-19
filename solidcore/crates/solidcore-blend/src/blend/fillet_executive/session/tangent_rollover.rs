@@ -42,11 +42,12 @@
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
 use super::ball_regular::{ball_section_at, set_ball_radius};
-use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use super::{FilletBody, FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
+use crate::blend::fillet_executive::p3::{FilletExecutive, VertexEntry};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
@@ -185,7 +186,389 @@ pub(super) struct Inputs {
     pub(super) chamfer: bool,
 }
 
+/// The topology tested in `grid_rollover`, independent of how far
+/// the ball rolls. Across a triangular support two tangent edges
+/// meet at the four-way vertex opposite the selected edge.
+fn borders_grid(k: &Kernel, target: &mut Brep, input: &Inputs) -> Result<bool> {
+    for face in input.faces {
+        let edges = face_p4::edges(target, face, None, false, None)?;
+        if edges.len() != 3 {
+            continue;
+        }
+        let mut sides = edges.into_iter().filter(|&e| e != input.edge);
+        let (Some(a), Some(b)) = (sides.next(), sides.next()) else {
+            continue;
+        };
+        let ((Some(u), Some(v)), (Some(w), Some(x))) = (
+            edge::start_end_vertices(target, a)?,
+            edge::start_end_vertices(target, b)?,
+        ) else {
+            continue;
+        };
+        let Some(grid) = [u, v].into_iter().find(|p| [w, x].contains(p)) else {
+            continue;
+        };
+        if crate::topology::vertex::edges(target, grid, None)?.len() != 4 {
+            continue;
+        }
+        let mut tangent = true;
+        for e in [a, b] {
+            tangent &= probe(test_manifold_tangent_rollover(k, target, e, input.tangency))?
+                .is_some_and(|(smooth, _)| smooth);
+        }
+        if tangent {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Each vertex of the picks' edges with the picks (index and vertices)
+/// that have it.
+type PickIndex<'a, V, P> = std::collections::BTreeMap<V, Vec<(usize, &'a P)>>;
+
+/// The [`PickIndex`] of `ends`, each pick's vertices read once.
+fn pick_index<V: Copy + Ord, P: AsRef<[V]>>(ends: &[P]) -> PickIndex<'_, V, P> {
+    let mut picks: PickIndex<'_, V, P> = std::collections::BTreeMap::new();
+    for (i, pair) in ends.iter().enumerate() {
+        for &v in pair.as_ref() {
+            picks.entry(v).or_default().push((i, pair));
+        }
+    }
+    picks
+}
+
+/// The picks of `index` connected to `at`, and their vertices (`at`
+/// among them). Each member's vertices are read once.
+fn connected_in<V: Copy + Ord, P: AsRef<[V]>>(
+    index: &PickIndex<'_, V, P>,
+    at: V,
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<V>,
+) {
+    let mut members = std::collections::BTreeSet::new();
+    let mut reached = std::collections::BTreeSet::from([at]);
+    let mut open = vec![at];
+    while let Some(v) = open.pop() {
+        for &(i, pair) in index.get(&v).into_iter().flatten() {
+            if !members.insert(i) {
+                continue;
+            }
+            for &w in pair.as_ref() {
+                if reached.insert(w) {
+                    open.push(w);
+                }
+            }
+        }
+    }
+    (members, reached)
+}
+
+/// A short rail shares its endpoints only with rounds in the same
+/// connected selection. A separate pick keeps its own fit. The picks
+/// come back in selection order. Each pick's vertices are read twice,
+/// once for the index and once in the walk, so a chain picked
+/// farthest first costs no more than one picked in order.
+fn connected_rounds<V: Copy + Ord, P: AsRef<[V]>>(ends: &[P], at: V) -> Vec<usize> {
+    let (members, _) = connected_in(&pick_index(ends), at);
+    members.into_iter().collect()
+}
+
+/// Sort the values of each group of `slots` (`group` naming a slot's,
+/// `None` leaving the slot as it is) by `key`, within the slots that
+/// group held.
+fn sort_within_groups<T: Copy, G: Ord, K: Ord>(
+    slots: &mut [T],
+    mut group: impl FnMut(&T) -> Option<G>,
+    mut key: impl FnMut(&T) -> K,
+) {
+    let mut groups = std::collections::BTreeMap::<G, Vec<&mut T>>::new();
+    for slot in slots {
+        if let Some(g) = group(&*slot) {
+            groups.entry(g).or_default().push(slot);
+        }
+    }
+    for held in groups.into_values() {
+        let mut values: Vec<T> = held.iter().map(|slot| **slot).collect();
+        values.sort_by_key(&mut key);
+        for (slot, value) in held.into_iter().zip(values) {
+            *slot = value;
+        }
+    }
+}
+
+/// A chain member's place in the trace order: its chain's two ends, its
+/// depth from the nearer end (the deepest first) and its edge.
+type ChainRank = (VertexId, VertexId, std::cmp::Reverse<usize>, EdgeId);
+
+/// Rank the members of each uniform open round chain that passes a
+/// tangent grid, from the chain's interior out. Every pick's edge counts
+/// at its vertices (`ends`), whatever its section, and a closed edge
+/// counts twice at its one vertex. So a pick that cannot join a chain
+/// (no `inputs`, a chamfer, another radius) still ends any chain it
+/// meets, as a branch, and a disjoint pick is a path of its own. A path
+/// is ranked only when every member is a circular round of one radius
+/// and an interior member borders a grid (`grid`).
+///
+/// # Errors
+/// A walk that revisits an edge, and those of `grid`.
+fn chain_ranks(
+    ids: &[FilletSolverId],
+    ends: &[Vec<VertexId>],
+    inputs: &[Option<Inputs>],
+    mut grid: impl FnMut(&Inputs) -> Result<bool>,
+) -> Result<std::collections::BTreeMap<FilletObject, ChainRank>> {
+    let mut links = std::collections::BTreeMap::<VertexId, Vec<_>>::new();
+    for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
+        let (a, b) = match *pair.as_slice() {
+            [a, b] => (a, b),
+            [a] => (a, a),
+            _ => continue,
+        };
+        let (solver, input) = (FilletObject::Solver(id), input.as_ref());
+        links.entry(a).or_default().push((b, solver, input));
+        links.entry(b).or_default().push((a, solver, input));
+    }
+    let mut ranks = std::collections::BTreeMap::new();
+    // A chain ends at a free end or a branch. Follow only degree-two
+    // vertices, so an unrelated rim meeting the chain is never traced
+    // as part of it. Ignore closed loops and visit each path just once.
+    for (&start, choices) in links.iter().filter(|(_, l)| l.len() != 2) {
+        'paths: for &(mut at, solver, first) in choices {
+            let mut path = vec![(solver, first)];
+            let mut prev = start;
+            while let Some([a, b]) = links.get(&at).map(Vec::as_slice) {
+                let &(to, next, input) = if a.0 == prev { b } else { a };
+                if path.len() >= ids.len() {
+                    return Err(defect("open round traversal revisited an edge", SM_ERR));
+                }
+                path.push((next, input));
+                prev = at;
+                at = to;
+            }
+            if start >= at || path.len() < 3 {
+                continue;
+            }
+            // The sign of an offset follows the orientation of its
+            // supporting face. Only its magnitude is the ball radius.
+            let Some(radius) = first.map(|f| f.offsets.map(f64::abs)) else {
+                continue;
+            };
+            let uniform = |i: &&Inputs| !i.chamfer && i.offsets.map(f64::abs) == radius;
+            let mut members = Vec::new();
+            for (solver, input) in path {
+                let Some(input) = input.filter(uniform) else {
+                    continue 'paths;
+                };
+                members.push((solver, input));
+            }
+            // Identify the grid by the support topology even when a
+            // small round has yet to roll past the triangular face.
+            let [_, interior @ .., _] = members.as_slice() else {
+                continue;
+            };
+            let mut borders = false;
+            for &(_, input) in interior {
+                if grid(input)? {
+                    borders = true;
+                    break;
+                }
+            }
+            if !borders {
+                continue;
+            }
+            let indices = 0..members.len();
+            for ((solver, input), (left, right)) in
+                members.into_iter().zip(indices.clone().zip(indices.rev()))
+            {
+                // Depth is independent of which end we walked from.
+                ranks.insert(
+                    solver,
+                    (start, at, std::cmp::Reverse(left.min(right)), input.edge),
+                );
+            }
+        }
+    }
+    Ok(ranks)
+}
+
+/// Put the ranked members in their chains' trace order, in the slots
+/// the ranked members of their connected selection held, so every other
+/// pick, and every other selection, keeps its slots. At a corner of two
+/// members the deeper goes first. The corners of a connected selection
+/// made only of ranked members are visited in vertex order, within the
+/// slots that selection's vertices held. A disjoint pick or chain
+/// therefore keeps its corners where they were, and a selection that
+/// meets an unranked pick (a branch) keeps its own corner order. The
+/// selections are indexed once and each walked once.
+fn order_executive<P: AsRef<[VertexId]>>(
+    exec: &mut FilletExecutive<FilletObject>,
+    ids: &[FilletSolverId],
+    ends: &[P],
+    ranks: &std::collections::BTreeMap<FilletObject, ChainRank>,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    if ranks.is_empty() {
+        return;
+    }
+    let ranked = |i: usize| {
+        let solver = ids.get(i).copied().map(FilletObject::Solver);
+        solver.filter(|s| ranks.contains_key(s))
+    };
+    // Each selection with a ranked member, named by its first such pick:
+    // its ranked solvers, and its vertices when every member is ranked.
+    let index = pick_index(ends);
+    let mut solver_selection = BTreeMap::new();
+    let mut corner_selection = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (i, pair) in ends.iter().enumerate() {
+        if ranked(i).is_none() || seen.contains(&i) {
+            continue;
+        }
+        let Some(&v) = pair.as_ref().first() else {
+            continue;
+        };
+        let (members, vertices) = connected_in(&index, v);
+        let whole = members.iter().all(|&j| ranked(j).is_some());
+        solver_selection.extend(members.iter().filter_map(|&j| ranked(j)).map(|s| (s, i)));
+        seen.extend(members);
+        if whole {
+            corner_selection.extend(vertices.into_iter().map(|w| (w, i)));
+        }
+    }
+    sort_within_groups(
+        &mut exec.solvers,
+        |s| solver_selection.get(s).copied(),
+        |s| ranks.get(s),
+    );
+    for entry in exec.vertex_corner_map.values_mut() {
+        if let VertexEntry::SolverEdgeuses(pending) = entry {
+            if pending.len() == 2 {
+                pending
+                    .sort_by_key(|eu| exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s)));
+            }
+        }
+    }
+    let selection = |v: &Option<FilletObject>| {
+        let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(x))) = v else {
+            return None;
+        };
+        corner_selection.get(x).copied()
+    };
+    sort_within_groups(&mut exec.filleted_vertices, selection, |&v| v);
+}
+
 impl FilletSession<'_> {
+    /// Trace a uniform open round from its interior out. At a grid, the
+    /// first trace seeds its neighbour and the first incident edge at
+    /// the corner supplies the shared trim vertex. Give the through
+    /// edges priority over the end edges in *both* traversals. Otherwise
+    /// an end can move the grid vertex before its neighbour reaches it.
+    fn order_grid_chains(
+        &mut self,
+        k: &Kernel,
+        ids: &[FilletSolverId],
+        ends: &[Vec<VertexId>],
+        inputs: &[Option<Inputs>],
+    ) -> Result<()> {
+        let ranks = chain_ranks(ids, ends, inputs, |input| {
+            borders_grid(k, self.objects.target, input)
+        })?;
+        order_executive(&mut self.executive, ids, ends, &ranks);
+        Ok(())
+    }
+
+    /// Mark the rounds at each grid, and fit each near grid's connected
+    /// selection at the part tolerance with the grid's zones refined.
+    /// Only rounds sharing the near grid's contacts are fitted; a
+    /// separate pick keeps its own fit. A selection with a pick that
+    /// cannot take that fit (a chamfer, or one without inputs) keeps its
+    /// own fits, its grid its zones, and its neighbour its own trace
+    /// budget: the quarter budget splits a fit the grid did not get, and
+    /// zones refined below the fit of the rails that meet there would
+    /// leave their ends apart. The selection's fit is read back after the
+    /// fit, as it stands: the fit declines a round of circular section
+    /// that carries a chamfer's definition, and answers `false` for a
+    /// selection already at the part tolerance too.
+    ///
+    /// # Errors
+    /// Those of the solver lookups and of the zone refinement.
+    fn settle_grids(
+        &mut self,
+        k: &Kernel,
+        ids: &[FilletSolverId],
+        ends: &[Vec<VertexId>],
+        inputs: &[Option<Inputs>],
+        grids: &[GridEnd],
+    ) -> Result<()> {
+        let part = self.objects.target.tolerance();
+        let mut fitted = Vec::new();
+        for g in grids {
+            let fine = 'fit: {
+                if !g.near {
+                    break 'fit false;
+                }
+                let members = connected_rounds(ends, g.at);
+                let rounds = members.iter().all(|&i| {
+                    inputs
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|input| !input.chamfer)
+                });
+                if !rounds {
+                    break 'fit false;
+                }
+                let selected: Vec<FilletSolverId> = members
+                    .iter()
+                    .filter_map(|&i| ids.get(i).copied())
+                    .collect();
+                let slots: std::collections::BTreeSet<_> =
+                    selected.iter().map(|id| id.0 as usize).collect();
+                self.objects.fit_rounds(|i| slots.contains(&i));
+                let mut at_part = true;
+                for &id in &selected {
+                    at_part &= self.objects.solver(id)?.base().approx_tol_3d <= part;
+                }
+                at_part
+            };
+            fitted.push(fine);
+        }
+        for (&id, pair) in ids.iter().zip(ends) {
+            let base = self.objects.solver_mut(id)?.base_mut();
+            base.grid_end = None;
+            base.trace_across_grid = false;
+            for (g, &fine) in grids.iter().zip(&fitted) {
+                if pair.contains(&g.at) {
+                    base.grid_end = Some(g.grid);
+                    base.trace_across_grid |= (!g.near || fine) && !pair.contains(&g.far);
+                }
+            }
+        }
+        let settled = grids.iter().zip(&fitted).filter(|(_, fine)| **fine);
+        self.refine_grid_zones(k, settled.map(|(g, _)| g))
+    }
+
+    /// The zones of each near grid of `grids` refined to the part tolerance
+    /// ([`GridZones::refine`]). A grid whose zones cannot be refined keeps
+    /// them; an error is the query's own. No solver's fit changes here: the
+    /// caller fits the rounds sharing each grid's contacts
+    /// ([`Self::settle_grids`]), and no other.
+    ///
+    /// # Errors
+    /// Those of the zone refinement.
+    fn refine_grid_zones<'a>(
+        &mut self,
+        k: &Kernel,
+        grids: impl IntoIterator<Item = &'a GridEnd>,
+    ) -> Result<()> {
+        for g in grids.into_iter().filter(|g| g.near) {
+            self.grid_zones
+                .refine(k, self.objects.target, g.grid, g.shared)?;
+        }
+        Ok(())
+    }
+
     /// A constant round of circular section, or a chamfer (the linear section on the same two
     /// offsets, #3465), whose ball's contact lies past a smooth far edge
     /// of a face beside it, all along its edge, rolls on the face beyond: that side's solver
@@ -374,41 +757,10 @@ impl FilletSession<'_> {
         // Adjacent solvers share the contacts. A coarser fit on either
         // side would let insertion identify the two ends of the short rail.
         if let Some(ends) = ends {
-            for (&id, pair) in ids.iter().zip(&ends) {
-                let base = self.objects.solver_mut(id)?.base_mut();
-                base.grid_end = None;
-                base.trace_across_grid = false;
-                for g in &grids {
-                    if pair.contains(&g.at) {
-                        base.grid_end = Some(g.grid);
-                        base.trace_across_grid |= !pair.contains(&g.far);
-                    }
-                }
+            if ids.len() >= 3 {
+                self.order_grid_chains(k, &ids, &ends, &all_inputs)?;
             }
-        }
-        self.refine_grid_zones(k, &grids)
-    }
-
-    /// The creation fit at the part tolerance, then the zones of each near grid of
-    /// `grids` refined to it ([`GridZones::refine`]). The two are one refinement: where
-    /// a solver of the blend keeps a coarser fit (the fit is refused for a blend with a
-    /// solver that is not a round of circular section), no zone is refined, as that fit
-    /// lets insertion identify the two ends of the short rail whatever the zones. A grid
-    /// whose zones cannot be refined keeps them; an error is the query's own.
-    fn refine_grid_zones(&mut self, k: &Kernel, grids: &[GridEnd]) -> Result<()> {
-        use super::BrepCreationAccess;
-        if !grids.iter().any(|g| g.near) {
-            return Ok(());
-        }
-        self.objects.creation_fit_at_part_tolerance()?;
-        let tol = self.objects.target.tolerance();
-        let coarser = |s: &SolverObject| s.base().approx_tol_3d > tol;
-        if self.objects.solvers.iter().flatten().any(coarser) {
-            return Ok(());
-        }
-        for g in grids.iter().filter(|g| g.near) {
-            self.grid_zones
-                .refine(k, self.objects.target, g.grid, g.shared)?;
+            self.settle_grids(k, &ids, &ends, &all_inputs, &grids)?;
         }
         Ok(())
     }
@@ -3885,6 +4237,8 @@ fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
+    use std::cmp::Reverse;
+    use std::collections::BTreeMap;
 
     /// A cylinder's offset toward its axis folds past its radius, and away from it never: the
     /// bound proves the offset regular at 4.5 toward the axis of a radius 5 cylinder and away
@@ -4001,6 +4355,691 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    #[test]
+    fn a_disjoint_pick_does_not_change_the_grid_component() {
+        let ends = [vec![2, 3], vec![7, 8], vec![1, 2], vec![3, 4]];
+        assert_eq!(connected_rounds(&ends, 1), [0, 2, 3]);
+        assert_eq!(connected_rounds(&ends, 4), [0, 2, 3]);
+        assert_eq!(connected_rounds(&ends, 7), [1]);
+    }
+
+    /// #46: a chain picked farthest first was rescanned once per member
+    /// (about 1,001,000 pair reads for 1000 edges). Each pick is now read
+    /// at most twice, and the members come back in selection order.
+    #[test]
+    fn connected_rounds_reads_each_pick_at_most_twice() {
+        use std::cell::Cell;
+        struct Counted<'a>([usize; 2], &'a Cell<usize>);
+        impl AsRef<[usize]> for Counted<'_> {
+            fn as_ref(&self) -> &[usize] {
+                self.1.set(self.1.get() + 1);
+                &self.0
+            }
+        }
+        let n = 1000;
+        let reads = Cell::new(0);
+        let forward: Vec<_> = (0..n).map(|i| Counted([i, i + 1], &reads)).collect();
+        let mut reverse: Vec<_> = (0..n).rev().map(|i| Counted([i, i + 1], &reads)).collect();
+        reverse.push(Counted([2 * n, 2 * n + 1], &reads));
+        let chain: Vec<usize> = (0..n).collect();
+        for at in [0, n] {
+            for picks in [&reverse, &forward] {
+                reads.set(0);
+                assert_eq!(connected_rounds(picks, at), chain);
+                assert!(reads.get() <= 4 * picks.len(), "{} reads", reads.get());
+            }
+        }
+        assert_eq!(connected_rounds(&reverse, 2 * n), [n]);
+    }
+
+    /// A synthetic pick: its solver and edge number, its section, and its
+    /// edge's vertices.
+    type Pick = (u32, Option<bool>, &'static [u32]);
+    const ROUND: Option<bool> = Some(false);
+    const CHAMFER: Option<bool> = Some(true);
+    /// A variable round: it has no roll-over inputs.
+    const VARIABLE: Option<bool> = None;
+
+    /// The chain ranks of `picks` (rounds of radius 1), the edges in `grid`
+    /// bordering a tangent grid.
+    #[allow(clippy::type_complexity)]
+    fn rank_picks(
+        picks: &[Pick],
+        grid: &[u32],
+    ) -> (
+        Vec<FilletSolverId>,
+        Vec<Vec<VertexId>>,
+        BTreeMap<FilletObject, ChainRank>,
+    ) {
+        let ids: Vec<_> = picks.iter().map(|&(id, ..)| FilletSolverId(id)).collect();
+        let ends: Vec<Vec<_>> = picks
+            .iter()
+            .map(|&(.., at)| at.iter().map(|&v| VertexId::from_index(v)).collect())
+            .collect();
+        let inputs: Vec<_> = picks
+            .iter()
+            .map(|&(id, section, _)| {
+                section.map(|chamfer| Inputs {
+                    edge: EdgeId::from_index(id),
+                    faces: [FaceId::from_index(0), FaceId::from_index(1)],
+                    offsets: [1., -1.],
+                    tangency: 1e-3,
+                    chamfer,
+                })
+            })
+            .collect();
+        let borders = |i: &Inputs| Ok(grid.contains(&i.edge.index()));
+        let ranks = chain_ranks(&ids, &ends, &inputs, borders).unwrap();
+        (ids, ends, ranks)
+    }
+
+    /// `picks` loaded as `LoadFilletSolver` loads them (a vertex's corner
+    /// where it is first met), then put in trace order: the solver slots,
+    /// and each corner's vertex with the solvers of its pending edge uses.
+    #[allow(clippy::type_complexity)]
+    fn trace_order(
+        picks: &[Pick],
+        grid: &[u32],
+    ) -> (
+        Vec<FilletObject>,
+        Vec<(Option<FilletObject>, Vec<FilletObject>)>,
+    ) {
+        let (ids, ends, ranks) = rank_picks(picks, grid);
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1., 1., 1.).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        let exec = &mut session.executive;
+        let vertex = |v| {
+            Some(FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Vertex(v),
+            ))
+        };
+        for (&id, pair) in ids.iter().zip(&ends) {
+            let solver = FilletObject::Solver(id);
+            exec.solvers.push(solver);
+            for (rail, &v) in (0..).zip(pair) {
+                let eu = crate::topology::EdgeuseId::from_index(2 * id.0 + rail);
+                let eu = FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                exec.edgeuse_solver_map.insert(eu, solver);
+                let corner = vertex(v);
+                if !exec.filleted_vertices.contains(&corner) {
+                    exec.filleted_vertices.push(corner);
+                }
+                let fresh = VertexEntry::SolverEdgeuses(Vec::new());
+                if let VertexEntry::SolverEdgeuses(pending) =
+                    exec.vertex_corner_map.entry(corner).or_insert(fresh)
+                {
+                    pending.push(eu);
+                }
+            }
+        }
+        order_executive(exec, &ids, &ends, &ranks);
+        let owner = |eu: &FilletObject| exec.edgeuse_solver_map[eu];
+        let mut corners = Vec::new();
+        for &at in &exec.filleted_vertices {
+            let Some(VertexEntry::SolverEdgeuses(pending)) = exec.vertex_corner_map.get(&at) else {
+                panic!("no pending corner at {at:?}");
+            };
+            corners.push((at, pending.iter().map(owner).collect()));
+        }
+        (exec.solvers.clone(), corners)
+    }
+
+    /// #42: a disjoint chamfer in the selection leaves a grid chain in the
+    /// trace order it has without the chamfer. The middle round goes first,
+    /// the chain's corners keep their order and edge-use order, and the
+    /// chamfer keeps its slot and its corners' slots. Control: a chamfer
+    /// that meets the chain is a branch there, and nothing is ranked.
+    #[test]
+    fn a_disjoint_chamfer_leaves_a_grid_chain_in_trace_order() {
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let v = |i| {
+            let at = EntityRef::Vertex(VertexId::from_index(i));
+            Some(FilletObject::Topology(FilletBody::Target, at))
+        };
+        // A terminal round first; round 2 is the middle one.
+        let chain: [Pick; 3] = [
+            (0, ROUND, &[3, 4]),
+            (1, ROUND, &[1, 2]),
+            (2, ROUND, &[2, 3]),
+        ];
+        let [a, b, c] = chain;
+        let disjoint: Pick = (9, CHAMFER, &[7, 8]);
+        let meeting: Pick = (9, CHAMFER, &[2, 9]);
+        let (alone, corners) = trace_order(&chain, &[2]);
+        assert_eq!(alone, [s(2), s(0), s(1)]);
+        let (with, with_corners) = trace_order(&[a, disjoint, b, c], &[2]);
+        assert_eq!(with, [s(2), s(9), s(0), s(1)]);
+        let order: Vec<_> = with_corners.iter().map(|&(at, _)| at).collect();
+        assert_eq!(order, [v(1), v(2), v(7), v(8), v(3), v(4)]);
+        let chain_corners: Vec<_> = with_corners
+            .into_iter()
+            .filter(|(_, pending)| !pending.contains(&s(9)))
+            .collect();
+        assert_eq!(chain_corners, corners);
+        let (branched, _) = trace_order(&[a, meeting, b, c], &[2]);
+        assert_eq!(branched, [s(0), s(9), s(1), s(2)]);
+    }
+
+    /// #43: a variable round (no inputs) meeting a chain's middle vertex
+    /// is a branch there, as a constant round or a chamfer is, and so is a
+    /// closed rim through that vertex: the walk stops at it and each side
+    /// is ranked on its own. Control: the circular chain alone is one walk,
+    /// ranked from its interior out.
+    #[test]
+    fn a_variable_rim_ends_a_grid_chain_walk() {
+        let chain: [Pick; 6] = [
+            (0, ROUND, &[1, 2]),
+            (1, ROUND, &[2, 3]),
+            (2, ROUND, &[3, 4]),
+            (3, ROUND, &[4, 5]),
+            (4, ROUND, &[5, 6]),
+            (5, ROUND, &[6, 7]),
+        ];
+        let ranks = |rim: Option<Pick>| {
+            let picks: Vec<_> = chain.iter().copied().chain(rim).collect();
+            rank_picks(&picks, &[1, 4])
+                .2
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let r = |from, to, depth, i| {
+            let rank = (VertexId::from_index(from), VertexId::from_index(to));
+            (
+                s(i),
+                (rank.0, rank.1, Reverse(depth), EdgeId::from_index(i)),
+            )
+        };
+        let whole = [r(1, 7, 0, 0), r(1, 7, 1, 1), r(1, 7, 2, 2)];
+        let whole = [whole, [r(1, 7, 2, 3), r(1, 7, 1, 4), r(1, 7, 0, 5)]].concat();
+        assert_eq!(ranks(None), whole);
+        let split = [r(1, 4, 0, 0), r(1, 4, 1, 1), r(1, 4, 0, 2)];
+        let split = [split, [r(4, 7, 0, 3), r(4, 7, 1, 4), r(4, 7, 0, 5)]].concat();
+        let rims: [Pick; 4] = [
+            (6, VARIABLE, &[4, 9]),
+            (6, ROUND, &[4, 9]),
+            (6, CHAMFER, &[4, 9]),
+            (6, VARIABLE, &[4]),
+        ];
+        for rim in rims {
+            assert_eq!(ranks(Some(rim)), split, "{rim:?}");
+        }
+    }
+
+    /// A grid chain of three rounds on vertices 11 to 14, its terminal
+    /// round picked first.
+    const HIGH: [Pick; 3] = [
+        (0, ROUND, &[13, 14]),
+        (1, ROUND, &[11, 12]),
+        (2, ROUND, &[12, 13]),
+    ];
+    /// The same chain on vertices 1 to 4.
+    const LOW: [Pick; 3] = [
+        (3, ROUND, &[3, 4]),
+        (4, ROUND, &[1, 2]),
+        (5, ROUND, &[2, 3]),
+    ];
+    /// The middle rounds of [`HIGH`] and [`LOW`], each bordering a grid.
+    const MIDDLES: [u32; 2] = [2, 5];
+
+    /// The solvers and the corners (each with its pending edge uses'
+    /// solvers) in trace order, as [`trace_order`] gives them.
+    type Order = (
+        Vec<FilletObject>,
+        Vec<(Option<FilletObject>, Vec<FilletObject>)>,
+    );
+
+    /// The trace orders `parts`, one after the other.
+    fn cat(parts: &[&Order]) -> Order {
+        let solvers = parts.iter().flat_map(|p| p.0.iter().copied()).collect();
+        let corners = parts.iter().flat_map(|p| p.1.iter().cloned()).collect();
+        (solvers, corners)
+    }
+
+    /// #35020: two disjoint grid chains each keep their solvers and
+    /// corners in the slots their own picks held, in either pick order,
+    /// each in the trace order it has alone (its pending edge uses too),
+    /// and a disjoint chamfer between them keeps its slot and its
+    /// corners'. One sort over both moved the low chain into the high
+    /// chain's slots when the high chain was picked first. Control: the
+    /// low chain first, where that sort agreed.
+    #[test]
+    fn disjoint_grid_chains_keep_their_own_slots_in_either_pick_order() {
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let (high, low) = (trace_order(&HIGH, &MIDDLES), trace_order(&LOW, &MIDDLES));
+        assert_eq!(high.0, [s(2), s(0), s(1)]);
+        assert_eq!(low.0, [s(5), s(3), s(4)]);
+        let chamfer: Pick = (9, CHAMFER, &[7, 8]);
+        let lone = trace_order(&[chamfer], &[]);
+        let orders = [[(HIGH, &high), (LOW, &low)], [(LOW, &low), (HIGH, &high)]];
+        for [(a, at_a), (b, at_b)] in orders {
+            assert_eq!(trace_order(&[a, b].concat(), &MIDDLES), cat(&[at_a, at_b]));
+            let between = [&a[..], &[chamfer][..], &b[..]].concat();
+            assert_eq!(trace_order(&between, &MIDDLES), cat(&[at_a, &lone, at_b]));
+        }
+    }
+
+    /// #35020: a selection with an unranked branch (a variable rim at a
+    /// chain's middle vertex) keeps its corners as loaded and sorts its
+    /// ranked members within its own solver slots, as it does alone, on
+    /// either side of a disjoint chain. One sort over both put the low
+    /// chain in the branched selection's slots when that selection was
+    /// picked first. Control: the low chain first.
+    #[test]
+    fn a_branched_selection_keeps_its_slots_beside_a_disjoint_chain() {
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let v = |i| {
+            let at = EntityRef::Vertex(VertexId::from_index(i));
+            Some(FilletObject::Topology(FilletBody::Target, at))
+        };
+        let branched: [Pick; 7] = [
+            (16, VARIABLE, &[19, 14]),
+            (10, ROUND, &[11, 12]),
+            (11, ROUND, &[12, 13]),
+            (12, ROUND, &[13, 14]),
+            (13, ROUND, &[14, 15]),
+            (14, ROUND, &[15, 16]),
+            (15, ROUND, &[16, 17]),
+        ];
+        let grid = [11, 14, 5];
+        let (alone, low) = (trace_order(&branched, &grid), trace_order(&LOW, &grid));
+        assert_eq!(alone.0, [s(16), s(11), s(10), s(12), s(14), s(13), s(15)]);
+        let at: Vec<_> = alone.1.iter().map(|&(at, _)| at).collect();
+        assert_eq!(at, [19, 14, 11, 12, 13, 15, 16, 17].map(v));
+        let picks = [
+            [&branched[..], &LOW[..]].concat(),
+            [&LOW[..], &branched[..]].concat(),
+        ];
+        let parts = [[&alone, &low], [&low, &alone]];
+        for (picks, parts) in picks.iter().zip(parts) {
+            assert_eq!(trace_order(picks, &grid), cat(&parts));
+        }
+    }
+
+    /// #35020: the ordering indexes the selection once and walks each
+    /// selection once, however many disjoint chains are ranked (each
+    /// chain's walk rebuilt the index from every pick). Three chains, the
+    /// highest picked first: each pick's vertices are read at most three
+    /// times, and the order is [`trace_order`]'s.
+    #[test]
+    fn grid_chain_ordering_indexes_the_selection_once() {
+        use std::cell::Cell;
+        struct Counted<'a>(Vec<VertexId>, &'a Cell<usize>);
+        impl AsRef<[VertexId]> for Counted<'_> {
+            fn as_ref(&self) -> &[VertexId] {
+                self.1.set(self.1.get() + 1);
+                &self.0
+            }
+        }
+        let top: [Pick; 3] = [
+            (6, ROUND, &[23, 24]),
+            (7, ROUND, &[21, 22]),
+            (8, ROUND, &[22, 23]),
+        ];
+        let picks = [top, HIGH, LOW].concat();
+        let grid = [2, 5, 8];
+        let (ids, ends, ranks) = rank_picks(&picks, &grid);
+        let (solvers, corners) = trace_order(&picks, &grid);
+        let reads = Cell::new(0);
+        let counted: Vec<_> = ends.iter().map(|e| Counted(e.clone(), &reads)).collect();
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1., 1., 1.).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        let exec = &mut session.executive;
+        exec.solvers = ids.iter().map(|&id| FilletObject::Solver(id)).collect();
+        let mut loaded = Vec::new();
+        for &at in ends.iter().flatten() {
+            let at = Some(FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Vertex(at),
+            ));
+            if !loaded.contains(&at) {
+                loaded.push(at);
+            }
+        }
+        exec.filleted_vertices = loaded;
+        order_executive(exec, &ids, &counted, &ranks);
+        assert!(reads.get() <= 3 * picks.len(), "{} reads", reads.get());
+        assert_eq!(exec.solvers, solvers);
+        let order: Vec<_> = corners.into_iter().map(|(at, _)| at).collect();
+        assert_eq!(exec.filleted_vertices, order);
+    }
+
+    /// The origin of the 10 mm box of [`settled`].
+    const ORIGIN: [f64; 3] = [0.; 3];
+
+    /// The edges `picks` of a 10 mm box (each by its end points, with its
+    /// section) blended at 1 in one session, every solver fitted at ten
+    /// times the part tolerance, and a near grid settled whose round is
+    /// the first pick, which runs from the origin. The part tolerance, and
+    /// each pick's fit, trace budget and grid mark.
+    fn settled(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+    ) -> (f64, Vec<(f64, f64, bool)>) {
+        let (tol, states, _) = settled_zone(picks);
+        (tol, states)
+    }
+
+    /// [`settled`], the grid's zone raised to twice the part tolerance
+    /// before the session, and that zone after the grid is settled.
+    fn settled_zone(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+    ) -> (f64, Vec<(f64, f64, bool)>, f64) {
+        settled_with(picks, |_, _| {})
+    }
+
+    /// [`settled_zone`], `edit` given the session's solvers and each
+    /// pick's solver, in pick order, once every fit is ten times the
+    /// part tolerance and before the grid is settled.
+    fn settled_with(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+        edit: impl FnOnce(&mut SessionObjects<'_>, &[FilletSolverId]),
+    ) -> (f64, Vec<(f64, f64, bool)>, f64) {
+        let s = settle_in(picks, |objects, picked, _| edit(objects, picked));
+        (s.tol, s.states, s.zone)
+    }
+
+    /// What [`settle_in`] leaves: the part tolerance; each pick's fit, trace
+    /// budget and grid mark, and the grid's zone, once settled; the zones the
+    /// session holds to give back, each as measured, by id (edges, then
+    /// vertices); and every zone of the body just before the grid step, after
+    /// it, and after the session's drop.
+    struct Settled {
+        tol: f64,
+        states: Vec<(f64, f64, bool)>,
+        zone: f64,
+        held: Zones,
+        zones: [Zones; 3],
+    }
+
+    /// [`settled_with`], `edit` given the grid too, and what the grid step
+    /// leaves through the drop.
+    fn settle_in(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+        edit: impl FnOnce(&mut SessionObjects<'_>, &[FilletSolverId], VertexId),
+    ) -> Settled {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
+            .unwrap();
+        let tol = b.tolerance();
+        let at = |b: &Brep, p: [f64; 3]| {
+            let p = Vec3::new(p[0], p[1], p[2]);
+            for e in b.edges().ids() {
+                for v in edge::vertices(b, e, None).unwrap().into_iter().flatten() {
+                    if vertex::point(b, v).unwrap().distance(p) < 1e-9 {
+                        return v;
+                    }
+                }
+            }
+            panic!("no vertex at {p:?}");
+        };
+        let edge_of = |b: &Brep, p: [f64; 3], q: [f64; 3]| {
+            let ends = [Some(at(b, p)), Some(at(b, q))];
+            let joins = |e: &EdgeId| {
+                let on = edge::vertices(b, *e, None).unwrap();
+                ends.iter().all(|v| on.contains(v))
+            };
+            b.edges().ids().find(joins).unwrap()
+        };
+        let edges: Vec<_> = picks.iter().map(|&(p, q, _)| edge_of(&b, p, q)).collect();
+        let grid = at(&b, [10., 10., 0.]);
+        vertex::set_tolerance(&mut b, grid, 2. * tol, false, false).unwrap();
+        let near = GridEnd {
+            grid,
+            at: at(&b, ORIGIN),
+            far: at(&b, picks[0].1),
+            near: true,
+            shared: false,
+        };
+        let sections: Vec<_> = picks.iter().map(|p| p.2).collect();
+        let sizes = vec![1.; picks.len()];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_per_edge_constant_radius(&mut k, &edges, &sizes, &sections, 1, 1.)
+            .unwrap();
+        let ids: Vec<_> = session
+            .executive
+            .solvers
+            .iter()
+            .map(|s| match *s {
+                FilletObject::Solver(id) => id,
+                _ => panic!("{s:?} is not a solver"),
+            })
+            .collect();
+        let inputs: Vec<_> = ids
+            .iter()
+            .map(|&id| session.rollover_inputs(id).unwrap())
+            .collect();
+        let ends = session.rounds_ends(&ids).unwrap().unwrap();
+        for &id in &ids {
+            let base = session.objects.solver_mut(id).unwrap().base_mut();
+            base.approx_tol_3d = 10. * tol;
+        }
+        let solver_of = |e: &EdgeId| {
+            let on = |i: &Option<Inputs>| i.as_ref().is_some_and(|i| i.edge == *e);
+            ids[inputs.iter().position(on).unwrap()]
+        };
+        let picked: Vec<_> = edges.iter().map(solver_of).collect();
+        edit(&mut session.objects, &picked, grid);
+        let before = zones(session.target());
+        let result = session.settle_grids(&k, &ids, &ends, &inputs, &[near]);
+        result.unwrap();
+        let state = |e: &EdgeId| {
+            let id = solver_of(e);
+            let base = session.objects.solver(id).unwrap().base();
+            (
+                base.approx_tol_3d,
+                base.trace_tol(),
+                base.grid_end.is_some(),
+            )
+        };
+        let states = edges.iter().map(state).collect();
+        let zone = vertex::tolerance(session.target(), grid).unwrap();
+        let back = &session.grid_zones;
+        let mut held: Zones = (
+            back.edges.iter().map(|&(e, _, z)| (e, z)).collect(),
+            back.vertices.iter().map(|&(v, _, z)| (v, z)).collect(),
+        );
+        held.0.sort_by_key(|h| h.0);
+        held.1.sort_by_key(|h| h.0);
+        let settled = zones(session.target());
+        drop(session);
+        Settled {
+            tol,
+            states,
+            zone,
+            held,
+            zones: [before, settled, zones(&b)],
+        }
+    }
+
+    /// #44: a near grid fits at the part tolerance exactly the rounds that
+    /// share its contacts, those connected to it. A disjoint chamfer does
+    /// not stop that fit, and a disjoint round keeps its own fit. Control:
+    /// without a disjoint pick the connected rounds settle the same way.
+    #[test]
+    fn a_near_grid_fits_only_the_rounds_sharing_its_contacts() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        // A and B meet at the origin; C and D meet neither them nor each other.
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let c = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let d = ([0., 10., 10.], [10., 10., 10.], Circular);
+        let (tol, alone) = settled(&[a, b]);
+        let fits = |states: &[(f64, f64, bool)]| states.iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(fits(&alone), [tol, tol]);
+        for other in [c, d] {
+            let (_, with) = settled(&[a, b, other]);
+            assert_eq!(fits(&with), [tol, tol, 10. * tol], "{:?}", other.2);
+            assert_eq!(with[..2], alone[..]);
+        }
+    }
+
+    /// #45: a near grid whose connected selection holds a chamfer is not
+    /// fitted, and the chamfer meeting the grid round keeps its trace
+    /// budget (`c3_trace_start` reads `trace_tol`) at its own fit, though
+    /// it keeps its grid mark. Control: a round there is fitted at the part
+    /// tolerance and traces at a quarter of it.
+    #[test]
+    fn an_unfitted_near_grid_leaves_its_neighbour_s_trace_budget() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let (tol, mixed) = settled(&[a, (ORIGIN, [0., 10., 0.], Linear)]);
+        let coarse = 10. * tol;
+        assert_eq!(mixed, [(coarse, coarse, true), (coarse, coarse, true)]);
+        let (_, rounds) = settled(&[a, (ORIGIN, [0., 10., 0.], Circular)]);
+        let quarter = FilletSolver::grid_contact_tol(tol);
+        assert_eq!(rounds, [(tol, tol, true), (tol, quarter, true)]);
+    }
+
+    /// A near grid's zones are refined together with the fit of the rounds
+    /// sharing its contacts, never alone: zones refined below the fit of
+    /// the rails that meet there leave their ends apart. A disjoint
+    /// chamfer, which keeps the whole blend's fit
+    /// (`creation_fit_at_part_tolerance`) from every solver, stops
+    /// neither. Control: a chamfer meeting the grid's round stops both.
+    #[test]
+    fn a_near_grid_refines_its_zones_only_with_its_fit() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let disjoint = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let (tol, rounds, zone) = settled_zone(&[a, b]);
+        assert_eq!((rounds[0].0, rounds[1].0, zone), (tol, tol, tol));
+        let (_, with, zone) = settled_zone(&[a, b, disjoint]);
+        let fits = (with[0].0, with[1].0, with[2].0);
+        assert_eq!((fits, zone), ((tol, tol, 10. * tol), tol));
+        let (_, mixed, zone) = settled_zone(&[a, (ORIGIN, [0., 10., 0.], Linear)]);
+        let coarse = 10. * tol;
+        assert_eq!((mixed[0].0, mixed[1].0, zone), (coarse, coarse, 2. * tol));
+    }
+
+    /// A near grid's zones are refined, and its neighbour traces at a
+    /// quarter of its fit, only once every round sharing its contacts is
+    /// at the part tolerance, whatever the fit answers. The fit declines a
+    /// circular round carrying a chamfer's definition (a chamfer given a
+    /// circular generator by `set_solver_generator`), whose inputs are a
+    /// round's; it answers `true` with a round's fit left unset (NaN).
+    /// Both keep the zone and the budget. Control: a selection already at
+    /// the part tolerance, which the fit answers `false`, is refined, and
+    /// a disjoint chamfer left coarse stops neither.
+    #[test]
+    fn a_declined_near_grid_fit_keeps_its_zones_and_its_neighbour_s_budget() {
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let disjoint = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let size = ChamferSize::Distances([1.; 2]);
+        let chamfer = ChamferDefinition::new(size, std::f64::consts::FRAC_PI_2).unwrap();
+        let (tol, declined, zone) = settled_with(&[a, b, disjoint], |objects, picked| {
+            objects.solver_mut(picked[1]).unwrap().base_mut().chamfer = Some(chamfer);
+        });
+        let (coarse, apart) = ((10. * tol, 10. * tol, true), (10. * tol, 10. * tol, false));
+        assert_eq!((declined, zone), (vec![coarse, coarse, apart], 2. * tol));
+        let (_, unset, zone) = settled_with(&[a, b], |objects, picked| {
+            objects
+                .solver_mut(picked[1])
+                .unwrap()
+                .base_mut()
+                .approx_tol_3d = f64::NAN;
+        });
+        assert_eq!(
+            (unset[0], unset[1].2, zone),
+            ((tol, tol, true), true, 2. * tol)
+        );
+        assert!(unset[1].0.is_nan() && unset[1].1.is_nan());
+        let (_, fine, zone) = settled_with(&[a, b, disjoint], |objects, picked| {
+            for &id in &picked[..2] {
+                objects.solver_mut(id).unwrap().base_mut().approx_tol_3d = tol;
+            }
+        });
+        let quarter = FilletSolver::grid_contact_tol(tol);
+        let fitted = vec![(tol, tol, true), (tol, quarter, true), apart];
+        assert_eq!((fine, zone), (fitted, tol));
+    }
+
+    /// On the per-edge path a near grid whose fit is refused (a chamfer meeting its
+    /// round, a round carrying a chamfer's definition, a round whose fit is unset)
+    /// holds no zone to give back: `grid_zones` is empty, and every zone, the grid's
+    /// and its edge's at 2 T among them, is the one from before the grid step, after
+    /// it and after the drop. Control: fitted, the session holds exactly the zones the
+    /// step lowered to T, each at the one it had (the grid's 2 T, its edge's 2 T), and
+    /// the drop gives every one back.
+    #[test]
+    fn a_near_grid_holds_zones_to_give_back_only_with_its_fit() {
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        /// The grid's first edge raised to twice the part tolerance, as the grid is.
+        fn loosen(objects: &mut SessionObjects<'_>, grid: VertexId) {
+            let target = &mut *objects.target;
+            let e = crate::topology::vertex::edges(target, grid, None).unwrap()[0];
+            let tol = target.tolerance();
+            edge::set_tolerance(target, e, 2. * tol, false, false).unwrap();
+        }
+        /// The entries whose zone in `now` is not the one in `was`, by id, each with
+        /// the zone it had; every one of them is `to` in `now`.
+        fn lowered<I: Copy + Ord + std::fmt::Debug>(
+            was: &[(I, f64)],
+            now: &[(I, f64)],
+            to: f64,
+        ) -> Vec<(I, f64)> {
+            let moved: Vec<_> = was.iter().zip(now).filter(|(x, y)| x != y).collect();
+            assert!(
+                moved.iter().all(|(x, y)| x.0 == y.0 && y.1 == to),
+                "{moved:?}"
+            );
+            let mut out: Vec<_> = moved.into_iter().map(|(x, _)| *x).collect();
+            out.sort_by_key(|x| x.0);
+            out
+        }
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let size = ChamferSize::Distances([1.; 2]);
+        let chamfer = ChamferDefinition::new(size, std::f64::consts::FRAC_PI_2).unwrap();
+        let refused = [
+            settle_in(&[a, (ORIGIN, [0., 10., 0.], Linear)], |o, _, grid| {
+                loosen(o, grid);
+            }),
+            settle_in(&[a, b], |o, picked, grid| {
+                loosen(o, grid);
+                o.solver_mut(picked[1]).unwrap().base_mut().chamfer = Some(chamfer);
+            }),
+            settle_in(&[a, b], |o, picked, grid| {
+                loosen(o, grid);
+                o.solver_mut(picked[1]).unwrap().base_mut().approx_tol_3d = f64::NAN;
+            }),
+        ];
+        for (case, s) in refused.iter().enumerate() {
+            let [before, settled, after] = &s.zones;
+            let loose = before.0.iter().any(|&(_, z)| z == 2. * s.tol);
+            assert_eq!((loose, s.zone), (true, 2. * s.tol), "{case}");
+            assert!(s.held.0.is_empty(), "{case}: {:?}", s.held);
+            assert!(s.held.1.is_empty(), "{case}: {:?}", s.held);
+            assert_eq!((settled, after), (before, before), "{case}");
+        }
+        let fitted = settle_in(&[a, b], |o, _, grid| loosen(o, grid));
+        let tol = fitted.tol;
+        let [before, settled, after] = &fitted.zones;
+        let fits = (fitted.states[0].0, fitted.states[1].0);
+        assert_eq!((fits, fitted.zone), ((tol, tol), tol));
+        let refined = (
+            lowered(&before.0, &settled.0, tol),
+            lowered(&before.1, &settled.1, tol),
+        );
+        assert_eq!(fitted.held, refined);
+        let grid_held: Vec<f64> = fitted.held.1.iter().map(|v| v.1).collect();
+        assert_eq!(grid_held, [2. * tol]);
+        let edge_held = fitted.held.0.iter().any(|&(_, z)| z == 2. * tol);
+        assert!(edge_held, "{:?}", fitted.held);
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -4527,85 +5566,6 @@ mod tests {
             }
             drop(session);
             assert_eq!(near(&b), before);
-        }
-    }
-
-    /// An edge of `b` with no vertex on any of `edges`.
-    fn apart(b: &Brep, edges: &[EdgeId]) -> EdgeId {
-        let taken: Vec<VertexId> = edges
-            .iter()
-            .flat_map(|&e| edge::vertices(b, e, None).unwrap().into_iter().flatten())
-            .collect();
-        b.edges()
-            .ids()
-            .find(|&o| {
-                edge::vertices(b, o, None)
-                    .unwrap()
-                    .into_iter()
-                    .flatten()
-                    .all(|v| !taken.contains(&v))
-            })
-            .unwrap()
-    }
-
-    /// Review, the solver state at a near grid: its zones and the fit at the part
-    /// tolerance T are one refinement. A round beside a chamfer, as the per-edge
-    /// sections prepare it (`fillet_edges_per_edge`), is fitted above T and the fit at T is
-    /// refused (it is for rounds only): every solver keeps its fit, the grid keeps its 2 T
-    /// zones and nothing is recorded to give back. Control: beside a second round both
-    /// solvers take T and the grid's zones are refined. The drop leaves the zones from
-    /// before the session either way.
-    #[test]
-    fn a_grid_s_zones_are_refined_only_with_every_solver_s_fit() {
-        use crate::topology::vertex;
-        let circular = FilletSurfaceGeneratorType::Circular;
-        for second in [FilletSurfaceGeneratorType::Linear, circular] {
-            let mut k = Kernel::default();
-            let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
-            let before = zones(&b);
-            let round = across(&b, e);
-            let beside = apart(&b, &[e, round]);
-            let mut session = FilletSession::new(&mut k, &mut b).unwrap();
-            session
-                .prepare_per_edge_constant_radius(
-                    &mut k,
-                    &[round, beside],
-                    &[1., 1.],
-                    &[circular, second],
-                    1,
-                    1.,
-                )
-                .unwrap();
-            let ids: Vec<FilletSolverId> = session
-                .executive
-                .solvers
-                .iter()
-                .filter_map(|o| match o {
-                    FilletObject::Solver(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(ids.len(), 2);
-            let fits = |s: &FilletSession<'_>| -> Vec<f64> {
-                let fit = |id| s.objects.solver(id).unwrap().base().approx_tol_3d;
-                ids.iter().copied().map(fit).collect()
-            };
-            let prepared = (fits(&session), zones(session.target()));
-            assert!(prepared.0.iter().all(|&fit| fit > tol), "{:?}", prepared.0);
-            session
-                .refine_grid_zones(&k, &[near_grid(grid, far)])
-                .unwrap();
-            if second == circular {
-                assert_eq!(fits(&session), [tol; 2]);
-                assert_eq!(edge::tolerance(session.target(), e).unwrap(), tol);
-                assert_eq!(vertex::tolerance(session.target(), grid).unwrap(), tol);
-            } else {
-                assert_eq!((fits(&session), zones(session.target())), prepared);
-                assert!(session.grid_zones.vertices.is_empty());
-                assert!(session.grid_zones.edges.is_empty());
-            }
-            drop(session);
-            assert_eq!(zones(&b), before);
         }
     }
 
