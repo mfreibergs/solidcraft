@@ -30,7 +30,8 @@
 //! tangency-labs/solidcore#423).
 //! `do_filleting` ends with the fork's `SplitFilletFacesAtRadiusCorners`, which the fork
 //! runs in `DoFillet` only, so a session driven step by step splits a round at its radius
-//! law's corners too.
+//! law's corners too. Then (not upstream) the end ribs noted with a knee are cut there
+//! (`end_rib_knees`).
 //! A failing `CreateFilletBrep` (or one that makes no faces) that noted no error notes
 //! `SM_FILERR_EDGE_PROBLEM` with what failed, and the caller's error info gets it (not
 //! upstream, #11360: upstream leaves code 0 and the default comment there).
@@ -599,6 +600,12 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             keys: &keys,
             owner_of: &owner_of,
         };
+        let separate_contacts = self
+            .0
+            .solvers
+            .iter()
+            .flatten()
+            .any(|solver| solver.base().grid_end.is_some());
         let SessionObjects {
             target,
             notification_records,
@@ -638,6 +645,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             stitch.ignore_problems = settings.ignore_problems;
             stitch.fast_edge_compare = settings.fast_edge_compare;
             stitch.squeeze_small_edges = settings.squeeze_small_edges;
+            stitch.preserve_joined_vertices(separate_contacts);
             stitch.split_edges_with_vertices = settings.split_edges_with_vertices;
             stitch.making_manifold_solid = settings.making_manifold_solid;
             stitch.remove_laminar_slivers = settings.remove_laminar_slivers;
@@ -997,6 +1005,7 @@ impl FilletSession<'_> {
             self.executive.error.comment = "ERROR: fillet parameters not set up.".into();
             return Err(invalid("fillet parameters not set up"));
         }
+        self.executive.clear_end_face_refusal();
         let noted_before = self.executive.error.clone();
         self.create_corners(k, None)?;
         // The missing-corner note this call's corner stage wrote is the reason the later
@@ -1092,6 +1101,12 @@ impl FilletSession<'_> {
             self.split_fillet_faces_at_radius_corners(k)
         } else {
             Ok(())
+        };
+        // (not upstream) an end rib that leaves its tangent end through a knee too sharp
+        // for one edge is cut at the knee's end, exactly (`end_rib_knees`)
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
+            (_, split) => split,
         };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished

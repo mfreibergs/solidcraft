@@ -693,6 +693,13 @@ pub struct FilletVertex {
     /// pieces, split by seams) the rail's search found no meeting on, where another End of the
     /// blend stands: the two Ends face each other along that edge. `None` otherwise.
     pub facing_end: Option<VertexId>,
+    /// The Join on this rail needs the neighbouring round's tangent
+    /// rollover before it has a common cross section.
+    pub(crate) awaits_grid_rollover: bool,
+    /// The last solve of this grid Join placed it at the grid: predicted shared, both
+    /// rounds' contacts solved in the grid's zone. The rail's departure proof takes the
+    /// body's tolerance at the grid from this, not from the prediction.
+    pub(crate) placed_at_grid: bool,
 }
 
 impl FilletVertex {
@@ -710,6 +717,8 @@ impl FilletVertex {
             tangent_end: false,
             end_face_run_on: None,
             facing_end: None,
+            awaits_grid_rollover: false,
+            placed_at_grid: false,
         }
     }
 
@@ -1460,6 +1469,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1487,7 +1510,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.

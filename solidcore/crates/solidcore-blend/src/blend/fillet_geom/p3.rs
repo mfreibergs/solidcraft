@@ -212,6 +212,69 @@ pub fn new_solver_fillet_geom(
 /// current fillet geometry is a pseudo-B-rep geometry id).
 type FilletIntersector<'s> = fillet_intersector::FilletIntersector<'s, 's, NoObject, FilletGeomId>;
 
+/// As in the initial trace, start at a tangent tip. The normals
+/// become parallel there, so a march towards it can lose its
+/// direction before the end is recorded. Re-evaluate the current
+/// offsets: the stored point types and positions are from before
+/// the rollover. The chord selects the outgoing branch.
+fn direction_from_tip(
+    k: &Kernel,
+    solver: &mut dyn FilletSolverOps,
+    points: &[TsectPnt],
+    fi: &FilletIntersector<'_>,
+) -> Result<Option<Vec3>> {
+    let [start, end] = points else {
+        return Ok(None);
+    };
+    if !matches!(
+        solver.solver().fsg,
+        Some(FilletSurfaceGenerator::Circular(_))
+    ) || solver.offset_radii_can_change()?
+    {
+        return Ok(None);
+    }
+    let mut at = |source: &TsectPnt| -> Result<TsectPnt> {
+        let mut p = source.clone();
+        p.point_type = IntersectionPointType::Unknown;
+        let [first, second] = &fi.base.base.uv_domains;
+        FilletSolver::compute_point_values(
+            solver,
+            k,
+            [p.uv_pos(SrfIndex::First), p.uv_pos(SrfIndex::Second)],
+            first,
+            second,
+            1.,
+            &mut p,
+            None,
+        )?;
+        Ok(p)
+    };
+    let tip = at(end)?;
+    if tip.point_type != IntersectionPointType::TangentPoint {
+        return Ok(None);
+    }
+    let other = at(start)?;
+    let chord = other.crv_pos() - tip.crv_pos();
+    Ok((other.point_type == IntersectionPointType::Crossing
+        && chord.length() > solver.solver().approx_tol_3d)
+        .then_some(chord))
+}
+
+/// Reaching the point alone need not replace the old surface and
+/// rails. Reverse only a complete replacement from this pass.
+///
+/// # Errors
+/// A tip trace which reached its end without building the round.
+fn tip_replacement(flush: fillet_intersector::FlushOutcome) -> Result<()> {
+    if flush.made && !flush.unmade {
+        return Ok(());
+    }
+    Err(SolidError::blend_trace(
+        OP_RECALC,
+        crate::error::blend::TraceFailure::TraceBuiltNoSurface,
+    ))
+}
+
 /// `sFI.DoPointIntersection(crContext, sTsectPnts, bExtendBefore, bExtendAfter,
 /// pOptMarchDir, NULL, &dTolerance, &dAngTol, ...)`: writes each point's curve
 /// parameter (negative when it is not on the traced curve).
@@ -713,7 +776,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_error_info(
             k, e, corner, corners, solvers, target, None,
@@ -733,7 +796,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_context_and_error_info(
@@ -764,7 +827,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         context: &impl super::p5::FilletEdgeContext,
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         // locals: get filletSurface FilletGeoms
@@ -1431,7 +1494,21 @@ impl FilletBrep {
                         .map(|&vu| self.fillet_vertexuse(vu).map(|r| r.tsect_pnt().clone()))
                         .collect::<Result<Vec<_>>>()?,
                 );
-                let traced = do_point_intersection(
+                let from_tip = if geom_type == FilletGeomType::Default
+                    && !is_closed_solver_edge
+                    && !extend_before
+                    && !extend_after
+                    && end_before.is_none()
+                    && end_after.is_none()
+                {
+                    direction_from_tip(k, solver, &pnts, &fi)?
+                } else {
+                    None
+                };
+                if from_tip.is_some() {
+                    pnts.reverse();
+                }
+                let mut traced = do_point_intersection(
                     &mut fi,
                     &mut *solver,
                     self,
@@ -1440,12 +1517,27 @@ impl FilletBrep {
                     &PointIntersectionOptions {
                         extend_before_start: extend_before,
                         extend_after_end: extend_after,
-                        start_direction: Some(march_dir),
+                        start_direction: Some(from_tip.unwrap_or(march_dir)),
                         end_direction: None,
                         approx_tol_3d: Some(tolerance),
                         ang_tol_rad: Some(ang_tol),
                     },
                 );
+                let flushed = fi.take_flush_outcome();
+                if let (Some(_), [tip, start]) = (from_tip, pnts.as_mut_slice()) {
+                    // In either direction the two parameters are zero and
+                    // the traced length (negative if the end was missed).
+                    // Keep the miss on the last point for the checks below.
+                    if start.curve_parameter >= 0. {
+                        traced = traced
+                            .and_then(|()| tip_replacement(flushed))
+                            .and_then(|()| {
+                                crate::blend::fillet_solver::p4::reverse_traced_geoms(k, self, [g])
+                            });
+                    }
+                    std::mem::swap(&mut tip.curve_parameter, &mut start.curve_parameter);
+                    pnts.reverse();
+                }
                 // the points are the vertex uses' SmTsectPnts upstream (written in
                 // place even when the call fails): copy them back before SER(eStat)
                 for (&vu, p) in tsect_pnts.iter().zip(pnts.iter().skip(skip_before)) {
@@ -2227,6 +2319,17 @@ mod tests {
     }
 
     #[test]
+    fn reaching_the_tip_does_not_prove_a_replacement() {
+        use crate::blend::fillet_intersector::FlushOutcome;
+        for (made, unmade) in [(false, false), (false, true), (true, true), (true, false)] {
+            assert_eq!(
+                tip_replacement(FlushOutcome { unmade, made }).is_ok(),
+                made && !unmade
+            );
+        }
+    }
+
+    #[test]
     fn solver_fillet_geom_starts_unprocessed_with_the_solver() {
         let k = Kernel::default();
         let g = new_solver_fillet_geom(
@@ -2536,7 +2639,14 @@ mod tests {
 
         // uses without fillet geometry
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&err),
@@ -2554,7 +2664,14 @@ mod tests {
 
         // neither end processed
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR), "{err:?}");
         assert_eq!(
@@ -2574,8 +2691,14 @@ mod tests {
         fb.fillet_vertex_mut(a)
             .unwrap()
             .set_status(FilStatus::Processed);
-        let r =
-            fb.calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new());
+        let r = fb.calc_edge_fillet_int_fillet(
+            &k,
+            e,
+            None,
+            CornerLookup::default(),
+            &[],
+            &mut Brep::new(),
+        );
         assert_ne!(
             r.as_ref().err().and_then(unit_of),
             Some("blend.fillet_geom_p5"),
@@ -2587,7 +2710,14 @@ mod tests {
             .unwrap()
             .set_status(FilStatus::Processed);
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR_NULL_POINTER), "{err:?}");
     }
@@ -2921,7 +3051,7 @@ mod tests {
             None,
             CornerLookup::default(),
             &solvers,
-            &Brep::new(),
+            &mut Brep::new(),
         )
         .unwrap();
 

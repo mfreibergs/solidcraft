@@ -248,7 +248,41 @@ pub(crate) fn rail_crossing_nearest(
     near: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3)>> {
-    let interval = rail.natural_interval();
+    let mut best = None;
+    let mut best_dist = BIG_DOUBLE;
+    for (t, pnt) in rail_crossings(k, rail, surface, tol)? {
+        let dist = pnt.distance(near);
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((t, pnt));
+        }
+    }
+    Ok(best)
+}
+
+/// Every crossing of the rail curve `rail` with `surface`, its parameter and point, in the
+/// order the intersection finds them.
+///
+/// # Errors
+///
+/// Those of the intersection and evaluations.
+pub(crate) fn rail_crossings(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossings_in(k, rail, surface, &rail.natural_interval(), tol)
+}
+
+/// Rail crossings on a specified part of the rail.
+pub(crate) fn rail_crossings_in(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
     let solutions = surface.global_curve_intersect(
         k,
         [
@@ -257,21 +291,18 @@ pub(crate) fn rail_crossing_nearest(
         ],
         &surface.natural_uv_domain_with_nurb(k)?,
         rail,
-        &interval,
+        interval,
         tol,
     )?;
-    let mut best = None;
-    let mut best_dist = BIG_DOUBLE;
-    for sol in solutions.as_slice() {
-        let t = sol.start.param(0)?;
-        let pnt = rail.evaluate_point(k, t)?;
-        let dist = pnt.distance(near);
-        if dist < best_dist {
-            best_dist = dist;
-            best = Some((t, pnt));
-        }
-    }
-    Ok(best)
+    solutions
+        .as_slice()
+        .iter()
+        .map(|sol| {
+            k.check_cancelled("blend::fillet_geom::p4::rail_crossings")?;
+            let t = sol.start.param(0)?;
+            Ok((t, rail.evaluate_point(k, t)?))
+        })
+        .collect()
 }
 
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
@@ -687,6 +718,9 @@ pub trait IntersectionTopologyContext {
     /// The managed edge is no longer live or belongs to another body.
     fn managed_edge_tolerance(&self, edge: EdgeId) -> Result<f64>;
     /// Merge the actual curve into its target face and associated managed edge.
+    /// `rail_grid`
+    /// is the grid of the rail's round (`FilletSolver::grid_end`), the only vertex the
+    /// face query may repair the rail's span at; `None` for any other curve.
     /// # Errors
     /// The native merge fails or lacks a required capability. Deleted edges are
     /// appended even on ordinary failure; the existing list is never cleared.
@@ -696,7 +730,7 @@ pub trait IntersectionTopologyContext {
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        tolerance: f64,
+        rail_grid: Option<VertexId>,
         pseudo_edge: EdgeId,
         managed_edge: EdgeId,
         deleted_edges: &mut Vec<EdgeId>,
@@ -2898,12 +2932,11 @@ impl FilletBrep {
                         face,
                         IntersectionFaceRole::Rail,
                         |context, target, marker| {
-                            let tolerance = context.managed_edge_tolerance(managed_edge)?;
                             let merged = context.merge_curve(
                                 self,
                                 target,
                                 face,
-                                tolerance,
+                                solver.grid_end,
                                 rail,
                                 managed_edge,
                                 &mut deleted_edges,
@@ -2957,12 +2990,13 @@ impl FilletBrep {
                 face,
                 IntersectionFaceRole::Side,
                 |context, target, marker| {
-                    let tolerance = context.managed_edge_tolerance(managed_edge)?;
+                    // A side edge has no grid vertex: every contact keeps the managed
+                    // edge's tolerance, and no rail span is repaired.
                     context.merge_curve(
                         self,
                         target,
                         face,
-                        tolerance,
+                        None,
                         edge,
                         managed_edge,
                         &mut deleted_edges,

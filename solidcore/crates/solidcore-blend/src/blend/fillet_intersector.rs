@@ -120,7 +120,7 @@
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
 mod skin_bound;
-pub(crate) use skin_bound::round_within_radius;
+pub(crate) use skin_bound::{mirrored_round_within_radius, round_within_radius};
 
 use crate::blend::fillet_custom_solver::{offset_evaluate_1st, ConstantRadiusAssistedFs};
 use crate::blend::fillet_geom::p1::{set_rail_curve, FilletBrep, FilletGeomId};
@@ -199,7 +199,7 @@ pub(super) const SKIN_ROUNDS: usize = 6;
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
 /// with (#15256): each round at most doubles them, and the span equalisation after it
 /// at most triples them again.
-const SKIN_STATION_FACTOR: usize = 64;
+pub(super) const SKIN_STATION_FACTOR: usize = 64;
 
 /// A span the skin check splits (#15256): its index, the parameter of its new station and
 /// the solver's section there.

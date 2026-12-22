@@ -231,7 +231,7 @@ pub enum BlendFailure {
     /// positive (an angle so small the second underflows to 0), offsets that overflow,
     /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
-    /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
+    /// distances, or distances whose feet cross; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
@@ -617,6 +617,15 @@ pub enum BlendFailure {
         /// The thumbweight asked.
         thumbweight: f64,
     },
+    /// A grid join's contact lies beyond its continuation edge. The site
+    /// names the edge. Outside the domain ([`ErrorKind::OutsideDomain`]),
+    /// status `SM_ERR_OUTSIDE_OF_DOMAIN`.
+    GridContactOutsideEdge {
+        /// The parameter of the solved contact.
+        parameter: f64,
+        /// The trimmed interval of the continuation edge.
+        interval: [f64; 2],
+    },
     /// A consistency check of the routine's own data did not hold, as the phrase says
     /// (upstream `AERN`, `SM_ERR_ASSERT_FAILURE`). A phrase cause
     /// ([`BlendFailure::is_phrase`]).
@@ -965,9 +974,10 @@ pub enum BlendFailure {
     },
     /// At a blending corner a rail meets the side edge `edge` nowhere: every guess along
     /// the side edge, again with a doubled extension, and every continuation of the side
-    /// edge past its far end found no point where the rail crosses it. An empty search
-    /// ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other corners the same miss is a
-    /// vertex status the corner analyses, not a failure.)
+    /// edge past its far end found no point where the rail crosses it. Also at a Join across
+    /// a tangent grid, where the adjacent round's rail meets the continuation `edge` at none
+    /// of its guesses. An empty search ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other
+    /// corners the same miss is a vertex status the corner analyses, not a failure.)
     RailEndMissesSideEdge {
         /// The side edge of the body.
         edge: crate::topology::EdgeId,
@@ -1363,6 +1373,15 @@ pub enum BlendFailure {
         /// The rail-end points.
         points: usize,
     },
+    /// The distance from a transferred rail's end to the receiving vertex
+    /// could not be bounded. The site names the vertex. Not within tolerance
+    /// ([`ErrorKind::NotWithinTolerance`]), status `SM_ERR_NOT_WITHIN_TOLERANCE`.
+    TransferredRailEndUnbounded {
+        /// The end parameter on the transferred curve.
+        parameter: f64,
+        /// The receiving vertex's tolerance.
+        tolerance: f64,
+    },
     /// The collection of the faces the rails enclose reached past a rail (the trim leaks):
     /// the failure's site face, where the check names it, is the face it reached. A defect
     /// ([`ErrorKind::TrimLeaks`]).
@@ -1529,6 +1548,7 @@ impl BlendFailure {
             Self::FilletsMeetInNoCurve { .. } => SM_ERR,
             Self::FilletsNotIntersected => SM_ERR,
             Self::GnSectionInvalid { .. } => SM_ERR_INVALID_INPUT,
+            Self::GridContactOutsideEdge { .. } => SM_ERR_OUTSIDE_OF_DOMAIN,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
             Self::InputMissing(_) => SM_ERR_NULL_POINTER,
             Self::InterpolantDropsToCurves { .. } => SM_ERR,
@@ -1623,6 +1643,7 @@ impl BlendFailure {
             Self::TargetNotGiven => SM_ERR_INVALID_INPUT,
             Self::Trace(t) => t.comparison_status(),
             Self::TraceMissesRailEnd { .. } => SM_ERR,
+            Self::TransferredRailEndUnbounded { .. } => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::TrimLoopDoesNotSeparate => SM_ERR,
             Self::TrimLoopOpen => SM_ERR,
             Self::UvCurveEndOffSurface { .. } => SM_ERR,
@@ -1710,6 +1731,7 @@ impl BlendFailure {
             Self::FilletsMeetInNoCurve { .. } => ErrorKind::NotFound,
             Self::FilletsNotIntersected => ErrorKind::Failed,
             Self::GnSectionInvalid { .. } => ErrorKind::InvalidInput,
+            Self::GridContactOutsideEdge { .. } => ErrorKind::OutsideDomain,
             Self::Inconsistent(_) => ErrorKind::Failed,
             Self::InputMissing(_) => ErrorKind::InvalidInput,
             Self::InterpolantDropsToCurves { .. } => ErrorKind::Unsupported,
@@ -1805,6 +1827,7 @@ impl BlendFailure {
             Self::TargetNotGiven => ErrorKind::InvalidInput,
             Self::Trace(t) => t.class(),
             Self::TraceMissesRailEnd { .. } => ErrorKind::NotFound,
+            Self::TransferredRailEndUnbounded { .. } => ErrorKind::NotWithinTolerance,
             Self::TrimLoopDoesNotSeparate => ErrorKind::TrimLeaks,
             Self::TrimLoopOpen => ErrorKind::TrimLeaks,
             Self::UvCurveEndOffSurface { .. } => ErrorKind::NotFound,
@@ -1904,6 +1927,7 @@ impl BlendFailure {
             Self::FilletsMeetInNoCurve { .. } => true,
             Self::FilletsNotIntersected => true,
             Self::GnSectionInvalid { .. } => true,
+            Self::GridContactOutsideEdge { .. } => true,
             Self::Inconsistent(_) => true,
             Self::InputMissing(_) => true,
             Self::InterpolantDropsToCurves { .. } => true,
@@ -1998,6 +2022,7 @@ impl BlendFailure {
             Self::TargetNotGiven => true,
             Self::Trace(_) => true,
             Self::TraceMissesRailEnd { .. } => true,
+            Self::TransferredRailEndUnbounded { .. } => true,
             Self::TrimLoopDoesNotSeparate => true,
             Self::TrimLoopOpen => true,
             Self::UvCurveEndOffSurface { .. } => true,
@@ -2075,7 +2100,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2303,6 +2328,11 @@ impl core::fmt::Display for BlendFailure {
             Self::GnSectionInvalid { order, thumbweight } => write!(
                 f,
                 "{}: a G^n cross-section takes an order of 2 to 4 and a thumbweight below 1, not order {order} and thumbweight {thumbweight}",
+                self.class()
+            ),
+            Self::GridContactOutsideEdge { parameter, interval: [lo, hi] } => write!(
+                f,
+                "{}: grid contact at {parameter} lies outside the continuation edge [{lo}, {hi}]",
                 self.class()
             ),
             Self::Inconsistent(what) => write!(f, "a consistency check failed: {what}"),
@@ -2776,6 +2806,11 @@ impl core::fmt::Display for BlendFailure {
             Self::TraceMissesRailEnd { missed, points } => write!(
                 f,
                 "{}: the fillet surface's trace missed {missed} of its {points} rail-end points",
+                self.class()
+            ),
+            Self::TransferredRailEndUnbounded { parameter, tolerance } => write!(
+                f,
+                "{}: cannot bound the transferred rail end at {parameter} within the vertex tolerance {tolerance}",
                 self.class()
             ),
             Self::TrimLoopDoesNotSeparate => {
@@ -4355,6 +4390,28 @@ mod tests {
     }
 
     #[test]
+    fn grid_contacts_and_rail_transfers_keep_their_parameters_and_status() {
+        assert_named_cause(
+            BlendFailure::GridContactOutsideEdge {
+                parameter: 1.5,
+                interval: [0., 1.],
+            },
+            ErrorKind::OutsideDomain,
+            SM_ERR_OUTSIDE_OF_DOMAIN,
+            "grid contact at 1.5 lies outside the continuation edge [0, 1]",
+        );
+        assert_named_cause(
+            BlendFailure::TransferredRailEndUnbounded {
+                parameter: 1.,
+                tolerance: 0.01,
+            },
+            ErrorKind::NotWithinTolerance,
+            SM_ERR_NOT_WITHIN_TOLERANCE,
+            "cannot bound the transferred rail end at 1 within the vertex tolerance 0.01",
+        );
+    }
+
+    #[test]
     fn the_fillet_edge_searches_and_missing_constructions_are_named() {
         use crate::topology::{EdgeId, EdgeuseId, FaceId, VertexId};
         let face = FaceId::from_index(2);
@@ -4607,6 +4664,13 @@ mod tests {
                 CornerStep::EndFaceMitreSideEdgeOtherConvexity,
                 ErrorKind::Unsupported,
             ),
+            (
+                CornerStep::EndFaceRunIntoMeetsOffEdge,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceRunIntoNeverMeets, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoNotPlane, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoParallel, ErrorKind::Unsupported),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5276,6 +5340,7 @@ mod tests {
                 ErrorKind::NotFound,
                 SM_ERR,
             ),
+            (RemovalStop::SplitRailNotJoined, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::TangentIntersectionNotFound,
                 ErrorKind::NotFound,
