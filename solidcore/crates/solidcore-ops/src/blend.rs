@@ -138,6 +138,8 @@ mod bore_cone;
 mod carry_on;
 mod consume;
 mod exact_round;
+mod extra_tries;
+pub use extra_tries::{refused_rounds_scope, RefusedRoundsScope};
 mod fill_past_flat;
 mod past_opening;
 mod past_voids;
@@ -4093,6 +4095,7 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
+    let _extra = refused_rounds_scope();
     let made = or_with_trace_ends_closed(|| {
         kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
         blend_impl_tried(
@@ -4813,7 +4816,9 @@ where
 /// its two faces tangent, where a round narrows to a point, the blend is built with the ordinary
 /// skins first, on a copy, and refused as too large if those are. Only where a skin was left
 /// without its refinement is it built again, with it, on a copy of its own. Refused then: what the
-/// ordinary skins gave, or where those were refused too, a third and last build. `body` changes
+/// ordinary skins gave, or where those were refused too, a third and last build. After such a
+/// refusal both are extra: a blend gets them once, for the refusals they help with, and with a
+/// limit to their work ([`extra_tries`]). `body` changes
 /// once, when the result is put in its place: a refused build may put a body back as it was yet
 /// leave it counted as changed ([`Body::take_from_unchanged`]).
 /// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]), and
@@ -4865,33 +4870,50 @@ fn with_point_skins<T>(
             ),
             _,
         ) => return Err(e),
+        (Err(refused), true) if !extra_tries::helps(&refused) || !extra_tries::left() => {
+            return Err(refused);
+        }
         (ordinary, true) => {
             let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
             // the build on a copy of its own; none where it is refused, with what the ordinary
             // skins left noted
-            let another = |point_end_only: bool| {
+            let another = |point_end_only: bool, extra: bool| {
                 let Some((again, mapped, _)) = copy_of_body() else {
                     return Ok(None);
                 };
-                let made = if point_end_only {
-                    with_point_end_skins(|| build(&again, mapped.as_ref()))
-                } else {
-                    build(&again, mapped.as_ref())
-                };
-                match made {
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-                    Ok(made) => Ok(Some((made, again))),
-                    Err(_) => {
-                        crate::session::note_back(note);
-                        crate::session::failure_back(failed.clone());
-                        Ok(None)
+                let build = || {
+                    if point_end_only {
+                        with_point_end_skins(|| build(&again, mapped.as_ref()))
+                    } else {
+                        build(&again, mapped.as_ref())
                     }
+                };
+                let made = if extra {
+                    extra_tries::extra(build)?
+                } else {
+                    match build() {
+                        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                        made => made.ok(),
+                    }
+                };
+                if made.is_none() {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed.clone());
                 }
+                Ok(made.map(|made| (made, again)))
             };
-            match (another(false)?, ordinary) {
-                (Some(refined), _) => refined,
-                (None, Ok(ordinary)) => (ordinary, copy),
-                (None, Err(refused)) => another(true)?.ok_or(refused)?,
+            match ordinary {
+                Ok(ordinary) => another(false, false)?.unwrap_or((ordinary, copy)),
+                Err(refused) => {
+                    let made = match another(false, true)? {
+                        None => another(true, true)?,
+                        refined => refined,
+                    };
+                    made.ok_or_else(|| {
+                        extra_tries::refused();
+                        refused
+                    })?
+                }
             }
         }
         (ordinary, false) => (ordinary?, copy),
@@ -4905,7 +4927,8 @@ fn with_point_skins<T>(
 
 /// What `build` makes of a blend, and where it is refused with a skin refined at a point end
 /// ([`noting_refined_point_skins`], solidcore#3750), what it makes with the ordinary skin
-/// there, or with one refined at the point end alone unless it is refused as too large. The
+/// there, or with one refined at the point end alone unless it is refused as too large or the
+/// blend has no extra build left ([`extra_tries`]). The
 /// finer skin is a smoother fit, no reason to lose a round that builds without it. Refused each
 /// time: the first refusal.
 fn or_with_ordinary_point_skins<T>(build: impl Fn() -> Result<T>) -> Result<T> {
@@ -4932,8 +4955,13 @@ fn or_with_ordinary_point_skins<T>(build: impl Fn() -> Result<T>) -> Result<T> {
         )
     };
     let made = match with_ordinary_point_skins(&build) {
-        Err(e) if !stops(&e) && !matches!(refused, Error::TooLarge { .. }) => {
-            with_point_end_skins(build)
+        Err(e)
+            if !stops(&e) && !matches!(refused, Error::TooLarge { .. }) && extra_tries::left() =>
+        {
+            extra_tries::extra(|| with_point_end_skins(build))?.ok_or_else(|| {
+                extra_tries::refused();
+                e
+            })
         }
         made => made,
     };
