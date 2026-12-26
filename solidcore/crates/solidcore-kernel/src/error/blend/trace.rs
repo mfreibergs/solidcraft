@@ -85,6 +85,16 @@ pub enum TraceFailure {
         /// The piece's weight at the joint's end.
         piece: f64,
     },
+    /// The union of the knots of the circular cross section generator's rails and centre
+    /// line has two consecutive knots, `knots`, that the B-spline knot fix-up at the kernel's
+    /// zero for parameters would merge or spread: no knot vector a B-spline keeps holds every
+    /// curve's knots, and moving a knot moves its curve. Also the rails' knots with a station
+    /// refined toward an end where they meet. The caller's curves
+    /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
+    KnotUnionTooClose {
+        /// The two consecutive knots of the union.
+        knots: [f64; 2],
+    },
     /// The law corners' classification was given no end parameter for the corner after
     /// piece `piece`: its `ends` hold fewer parameters than there are pieces. The
     /// caller's input ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
@@ -172,10 +182,16 @@ pub enum TraceFailure {
         /// The distance between the two points.
         distance: f64,
     },
-    /// A point on one of a law dip's two circles inverts onto the image of the zone's other
-    /// end, so the circle's ray in the inverted plane has no direction
+    /// A point on one of a law dip's two circles is at one of the zone's ends: it inverts
+    /// onto the image of the other end, or it is the end the zone is inverted about and has
+    /// no image. Either way the circle's ray in the inverted plane has no direction
     /// ([`ErrorKind::Degenerate`]).
     ZoneFootAtPole,
+    /// A point the caller gave the sphere zone (an end or a point on one of its circles) is
+    /// not finite, or the ends are so far apart that the square of their distance is not.
+    /// Checked first: a NaN would pass every later `<=` refusal. The caller's input
+    /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
+    ZonePointNotFinite,
     /// A law dip's two circles open a wedge whose cosine `cos` is within the square root of
     /// the effective zero of a half turn, past what the zone's one rational quadratic patch
     /// represents to its accuracy ([`ErrorKind::Unsupported`]).
@@ -209,6 +225,7 @@ impl TraceFailure {
             Self::CurveNotExtendable => ErrorKind::Unsupported,
             Self::EdgeFacesTangent { .. } => ErrorKind::InvalidInput,
             Self::JointWeightNotPositive { .. } => ErrorKind::Unsupported,
+            Self::KnotUnionTooClose { .. } => ErrorKind::InvalidInput,
             Self::LawCornerEndMissing { .. } => ErrorKind::InvalidInput,
             Self::NoSingleSurfaceFoot { .. } => ErrorKind::NotFound,
             Self::RailKnotsNotRefinable { .. } => ErrorKind::InvalidInput,
@@ -225,6 +242,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => ErrorKind::NotFound,
             Self::ZoneEndsCoincide { .. } => ErrorKind::Degenerate,
             Self::ZoneFootAtPole => ErrorKind::Degenerate,
+            Self::ZonePointNotFinite => ErrorKind::InvalidInput,
             Self::ZoneWedgeNearHalfTurn { .. } => ErrorKind::Unsupported,
             Self::ZoneWeightNotPositive { .. } => ErrorKind::Unsupported,
         }
@@ -246,6 +264,7 @@ impl TraceFailure {
             Self::CurveNotExtendable => SM_ERR,
             Self::EdgeFacesTangent { .. } => SM_ERR,
             Self::JointWeightNotPositive { .. } => SM_ERR,
+            Self::KnotUnionTooClose { .. } => SM_ERR,
             Self::LawCornerEndMissing { .. } => SM_ERR,
             Self::NoSingleSurfaceFoot { .. } => SM_ERR,
             Self::RailKnotsNotRefinable { .. } => SM_ERR,
@@ -262,6 +281,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => SM_ERR_NULL_POINTER,
             Self::ZoneEndsCoincide { .. } => SM_ERR,
             Self::ZoneFootAtPole => SM_ERR,
+            Self::ZonePointNotFinite => SM_ERR,
             Self::ZoneWedgeNearHalfTurn { .. } => SM_ERR,
             Self::ZoneWeightNotPositive { .. } => SM_ERR,
         }
@@ -309,6 +329,11 @@ impl core::fmt::Display for TraceFailure {
                 "the weights at a joint of the round's pieces, {joined} and {piece}, are not \
                  both positive with a finite ratio"
             ),
+            Self::KnotUnionTooClose { knots: [a, b] } => write!(
+                f,
+                "the section knots {a} and {b} are too close for \
+                 a B-spline to keep both"
+            ),
             Self::LawCornerEndMissing { piece } => {
                 write!(f, "the law corner after piece {piece} has no end parameter")
             }
@@ -351,8 +376,9 @@ impl core::fmt::Display for TraceFailure {
                 "the sphere zone's two ends are {distance} apart, within the effective zero"
             ),
             Self::ZoneFootAtPole => {
-                f.write_str("a point of the sphere zone's circles inverts onto its other end")
+                f.write_str("a point of the sphere zone's circles is at one of its ends")
             }
+            Self::ZonePointNotFinite => f.write_str("a point of the sphere zone is not finite"),
             Self::ZoneWedgeNearHalfTurn { cos } => write!(
                 f,
                 "the sphere zone's wedge (cosine {cos}) is too near a half turn for one patch"

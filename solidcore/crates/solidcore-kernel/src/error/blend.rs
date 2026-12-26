@@ -95,7 +95,7 @@ pub use overflow::OverflowInput;
 pub use rational::NodalArc;
 pub use rational::SectionShape;
 pub use rational::WeightStep;
-pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy};
 pub use removal::removal_class;
 pub use removal::RemovalInput;
 pub use removal::RemovalRefusal;
@@ -231,7 +231,7 @@ pub enum BlendFailure {
     /// positive (an angle so small the second underflows to 0), offsets that overflow,
     /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
-    /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
+    /// distances, or distances whose feet cross; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
@@ -1207,6 +1207,19 @@ pub enum BlendFailure {
         /// The section's parameter along the trace.
         s: f64,
     },
+    /// The fitted normal still misses the circle's tangent plane along a rail
+    /// after refining the sections of a constant round (angles in radians).
+    /// Class [`ErrorKind::NotWithinTolerance`], status `SM_ERR`.
+    SkinNormalPastStationCap {
+        /// The angular tolerance.
+        asked: f64,
+        /// Largest sampled normal turn.
+        reached: f64,
+        /// Sections at the limit.
+        stations: usize,
+        /// Refinement rounds completed.
+        rounds: usize,
+    },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
     /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
@@ -1592,6 +1605,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => SM_ERR,
             Self::SizeBelowResolution { .. } => SM_ERR_INVALID_INPUT,
             Self::SkinMeasureNotFinite { .. } => SM_ERR,
+            Self::SkinNormalPastStationCap { .. } => SM_ERR,
             Self::SkinPastStationCap { .. } => SM_ERR,
             Self::Solver(s) => s.comparison_status(),
             Self::SolverFaceIndexInvalid { .. } => SM_ERR_INVALID_INPUT,
@@ -1636,7 +1650,7 @@ impl BlendFailure {
             Self::BadIntersections(_) => ErrorKind::Failed,
             Self::BallTriangleNotOnePatch { .. } => ErrorKind::Unsupported,
             Self::BallsNest { .. } => ErrorKind::BallsFold,
-            Self::BandInputMissing(_) => ErrorKind::Missing,
+            Self::BandInputMissing(_) => ErrorKind::InvalidInput,
             Self::BevelVertexNotFilleted => ErrorKind::InvalidInput,
             Self::BlendingRailEndOffFace { .. } => ErrorKind::NotFound,
             Self::BlendingRailOffFace { .. } => ErrorKind::NotFound,
@@ -1644,7 +1658,7 @@ impl BlendFailure {
             Self::BoundSurfaceRemoved => ErrorKind::InvalidInput,
             Self::ChamferFaceNotOfEdge => ErrorKind::InvalidInput,
             Self::ChamferSizeInvalid => ErrorKind::InvalidInput,
-            Self::CliffInputMissing { .. } => ErrorKind::Missing,
+            Self::CliffInputMissing { .. } => ErrorKind::InvalidInput,
             Self::CliffRailEndsReversed { .. } => ErrorKind::Unsupported,
             Self::CliffSurfaceMissesEdge { .. } => ErrorKind::NotFound,
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
@@ -1663,14 +1677,14 @@ impl BlendFailure {
             Self::CreaseTrimNotBuilt(stop) => stop.class(),
             Self::CrossSectionOnOneGeometry => ErrorKind::Unsupported,
             Self::CrossSectionTypeUnknown => ErrorKind::InvalidInput,
-            Self::CrossingInputMissing(_) => ErrorKind::Missing,
+            Self::CrossingInputMissing(_) => ErrorKind::InvalidInput,
             Self::CrossingNotFinite => ErrorKind::StageFailed,
             Self::CurveKindNotBuilt { .. } => ErrorKind::Unsupported,
             Self::CurveProjectionEmpty { .. } => ErrorKind::NotFound,
             Self::CurveWithoutNet { .. } => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EaseGeometryNotBSpline(_) => ErrorKind::Unsupported,
-            Self::EaseInputMissing(_) => ErrorKind::Missing,
+            Self::EaseInputMissing(_) => ErrorKind::InvalidInput,
             Self::EaseNotBuilt(stop) => stop.class(),
             Self::EdgeNotFilletable { .. } => ErrorKind::InvalidInput,
             Self::EdgeNotInTarget { .. } => ErrorKind::InvalidInput,
@@ -1729,7 +1743,7 @@ impl BlendFailure {
             Self::NotConverged(_) => ErrorKind::NotConverged,
             Self::NotWithinTolerance(_) => ErrorKind::NotWithinTolerance,
             Self::OutsideDomain(_) => ErrorKind::OutsideDomain,
-            Self::OverflowInputMissing(_) => ErrorKind::Missing,
+            Self::OverflowInputMissing(_) => ErrorKind::InvalidInput,
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
@@ -1751,7 +1765,7 @@ impl BlendFailure {
             Self::RailNotBlending { .. } => ErrorKind::InvalidInput,
             Self::RationalRoundOutOfTolerance { .. } => ErrorKind::NotWithinTolerance,
             Self::RationalWeightsUnavailable { .. } => ErrorKind::Unsupported,
-            Self::RemovalInputMissing(_) => ErrorKind::Missing,
+            Self::RemovalInputMissing(_) => ErrorKind::InvalidInput,
             Self::RemovalRefused(reason) => removal_class(*reason),
             Self::RemovalStopped(stop) => stop.class(),
             Self::RibFitCap { .. } => ErrorKind::NotWithinTolerance,
@@ -1773,6 +1787,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => ErrorKind::SideEdgeDegenerate,
             Self::SizeBelowResolution { .. } => ErrorKind::InvalidInput,
             Self::SkinMeasureNotFinite { .. } => ErrorKind::StageFailed,
+            Self::SkinNormalPastStationCap { .. } => ErrorKind::NotWithinTolerance,
             Self::SkinPastStationCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Solver(s) => s.class(),
             Self::SolverFaceIndexInvalid { .. } => ErrorKind::InvalidInput,
@@ -1965,6 +1980,7 @@ impl BlendFailure {
             Self::SideEdgeTangentVanishes { .. } => true,
             Self::SizeBelowResolution { .. } => true,
             Self::SkinMeasureNotFinite { .. } => true,
+            Self::SkinNormalPastStationCap { .. } => true,
             Self::SkinPastStationCap { .. } => true,
             Self::Solver(_) => true,
             Self::SolverFaceIndexInvalid { .. } => true,
@@ -2059,7 +2075,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2662,6 +2678,16 @@ impl core::fmt::Display for BlendFailure {
             Self::SkinMeasureNotFinite { s } => write!(
                 f,
                 "{}: the skin check computed a value that is not finite at s = {s}",
+                self.class()
+            ),
+            Self::SkinNormalPastStationCap {
+                asked,
+                reached,
+                stations,
+                rounds,
+            } => write!(
+                f,
+                "{}: the round's rail normal turns {reached} rad, limit {asked} rad, with {stations} stations after {rounds} rounds",
                 self.class()
             ),
             Self::SkinPastStationCap {
@@ -4581,6 +4607,13 @@ mod tests {
                 CornerStep::EndFaceMitreSideEdgeOtherConvexity,
                 ErrorKind::Unsupported,
             ),
+            (
+                CornerStep::EndFaceRunIntoMeetsOffEdge,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceRunIntoNeverMeets, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoNotPlane, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoParallel, ErrorKind::Unsupported),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5012,8 +5045,8 @@ mod tests {
     }
 
     /// #19825: each cause the ease of a round before a setback names is no phrase, replaces
-    /// the status it keeps, has its class (a missing input is `Missing`, neither a defect
-    /// nor a refusal; a stop has its stop's kind), and is worded with its class.
+    /// the status it keeps, has its class (a missing input is `InvalidInput`, neither a
+    /// defect nor a refusal; a stop has its stop's kind), and is worded with its class.
     #[test]
     fn the_ease_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5032,7 +5065,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::EaseInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5103,9 +5136,8 @@ mod tests {
     }
 
     /// #19826: each cause the fillet removal names is no phrase, replaces the status it
-    /// keeps, has its class (a missing link of the topology it walks is `Missing`; a stop
-    /// has its stop's kind), is neither a defect nor a refusal, and is worded with its
-    /// class.
+    /// keeps, has its class (a missing input is `InvalidInput`; a stop has its stop's
+    /// kind), is neither a defect nor a refusal, and is worded with its class.
     #[test]
     fn the_removal_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5125,7 +5157,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::RemovalInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5250,6 +5282,7 @@ mod tests {
                 ErrorKind::NotFound,
                 SM_ERR,
             ),
+            (RemovalStop::SplitRailNotJoined, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::TangentIntersectionNotFound,
                 ErrorKind::NotFound,
@@ -5257,7 +5290,7 @@ mod tests {
             ),
             (
                 RemovalStop::UvTrimNotMade,
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ),
             (
@@ -5298,9 +5331,9 @@ mod tests {
     }
 
     /// #19825: each cause the overflows name is no phrase, replaces the status it
-    /// keeps, has its class (a missing input is `Missing`, neither a defect nor a refusal:
-    /// the overflow's helpers read the caller's body and the executive's sheet alike), and
-    /// is worded with its class.
+    /// keeps, has its class (a missing input is `InvalidInput`, neither a defect nor a
+    /// refusal: the overflow's helpers read the caller's body and the executive's sheet
+    /// alike), and is worded with its class.
     #[test]
     fn the_cliff_overflow_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
@@ -5313,7 +5346,7 @@ mod tests {
         ] {
             rows.push((
                 BlendFailure::OverflowInputMissing(input),
-                ErrorKind::Missing,
+                ErrorKind::InvalidInput,
                 SM_ERR_NULL_POINTER,
             ));
         }
@@ -5352,7 +5385,7 @@ mod tests {
         }
         assert_eq!(
             BlendFailure::OverflowInputMissing(OverflowInput::FaceSurface).to_string(),
-            "missing: a face a blend's overflow reads has no surface"
+            "invalid_input: a face a blend's overflow reads has no surface"
         );
     }
 
@@ -5367,6 +5400,7 @@ mod tests {
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),
+            (KeepStop::FeatureLost, ErrorKind::NotFound),
             (KeepStop::RoundNotClosed, ErrorKind::NotFound),
             (KeepStop::RoundNotSewn, ErrorKind::Failed),
         ] {
